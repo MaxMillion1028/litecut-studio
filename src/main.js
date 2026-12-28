@@ -250,7 +250,7 @@ function bootstrapApp() {
     if (document.activeElement !== inpProjName) {
       inpProjName.value = state.timeline.name;
     }
-    if (!state.ui.isPlaying && reason !== 'ui') {
+    if (!state.ui.isPlaying && !state.ui.exportModalOpen) {
       renderCurrentFrame();
     }
   });

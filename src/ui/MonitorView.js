@@ -1,20 +1,26 @@
 import { Icons } from './icons.js';
 import { formatTimecode } from '../core/timelineOps.js';
 
+const PREVIEW_TIERS = [
+  { scale: 0.35, width: 672, height: 378, label: '預覽：360p 極速不卡' },
+  { scale: 0.5, width: 960, height: 540, label: '預覽：540p 均衡清晰' },
+  { scale: 1.0, width: 1920, height: 1080, label: '預覽：1080p 原畫檢查' },
+];
+
 export function mountMonitorView(container, store, compositor, transportActions) {
   container.innerHTML = `
     <div class="panel-header">
       <span class="panel-title">節目監視器 PROGRAM VIEWER (16:9)</span>
       <div style="display:flex;align-items:center;gap:6px;">
-        <button id="btn-preview-quality" class="btn btn-sm btn-active" title="540p 半解析度預覽可大幅降低舊款與 8GB MacBook Pro 記憶體負擔（不影響最終 1080p 輸出畫質）">
-          預覽：540p 省電順暢
+        <button id="btn-preview-quality" class="btn btn-sm btn-active" title="點擊切換預覽解析度（360p 極速不卡 / 540p 均衡 / 1080p 原畫），完全不影響最終 YouTube 1080p 輸出畫質">
+          預覽：360p 極速不卡
         </button>
       </div>
     </div>
     <div class="monitor-body">
       <div class="canvas-stage">
         <div class="canvas-aspect-box">
-          <canvas id="preview-canvas" width="960" height="540"></canvas>
+          <canvas id="preview-canvas" width="672" height="378"></canvas>
         </div>
       </div>
       <div class="monitor-transport">
@@ -40,11 +46,12 @@ export function mountMonitorView(container, store, compositor, transportActions)
   const btnPlay = container.querySelector('#btn-play-toggle');
 
   btnQuality.addEventListener('click', () => {
-    const { timeline } = store.getState();
-    const nextScale = timeline.settings.previewScale === 0.5 ? 1.0 : 0.5;
+    const curScale = store.getState().timeline.settings.previewScale || 0.35;
+    const idx = PREVIEW_TIERS.findIndex((t) => Math.abs(t.scale - curScale) < 0.05);
+    const nextTier = PREVIEW_TIERS[(idx + 1) % PREVIEW_TIERS.length];
     store.commitTimeline((draft) => {
-      draft.settings.previewScale = nextScale;
-    }, nextScale === 0.5 ? '已切換為 540p 省電順暢預覽' : '已切換為 1080p 原畫預覽');
+      draft.settings.previewScale = nextTier.scale;
+    }, `已切換為 ${nextTier.label}（不影響輸出成片畫質）`);
   });
 
   container.querySelector('#btn-skip-start').addEventListener('click', () => transportActions.seekTo(0));
@@ -55,7 +62,7 @@ export function mountMonitorView(container, store, compositor, transportActions)
   container.querySelector('#btn-step-fwd').addEventListener('click', () => transportActions.stepFrames(1));
   btnPlay.addEventListener('click', () => transportActions.togglePlay());
 
-  // Direct mouse dragging of subtitles right on the 16:9 preview monitor!
+  // Direct mouse dragging of subtitles right on the 16:9 preview monitor
   let dragSubState = null;
 
   canvas.addEventListener('pointerdown', (e) => {
@@ -120,16 +127,18 @@ export function mountMonitorView(container, store, compositor, transportActions)
   canvas.addEventListener('pointercancel', endSubDrag);
 
   let lastPlaying = false;
-  let lastScale = 0.5;
+  let lastScale = 0.35;
 
   function updateMonitorChrome(state) {
-    const scale = state.timeline.settings.previewScale || 0.5;
-    if (scale !== lastScale) {
+    const scale = state.timeline.settings.previewScale || 0.35;
+    if (Math.abs(scale - lastScale) > 0.01) {
       lastScale = scale;
-      canvas.width = scale === 1.0 ? 1920 : 960;
-      canvas.height = scale === 1.0 ? 1080 : 540;
-      btnQuality.textContent = scale === 1.0 ? '預覽：1080p 原畫清晰' : '預覽：540p 省電順暢';
-      btnQuality.classList.toggle('btn-active', scale === 0.5);
+      const tier =
+        PREVIEW_TIERS.find((t) => Math.abs(t.scale - scale) < 0.05) || PREVIEW_TIERS[0];
+      canvas.width = tier.width;
+      canvas.height = tier.height;
+      btnQuality.textContent = tier.label;
+      btnQuality.classList.toggle('btn-active', tier.scale < 1.0);
     }
 
     const fps = state.timeline.settings.fps || 30;
@@ -138,9 +147,7 @@ export function mountMonitorView(container, store, compositor, transportActions)
 
     if (state.ui.isPlaying !== lastPlaying) {
       lastPlaying = state.ui.isPlaying;
-      btnPlay.innerHTML = lastPlaying
-        ? `${Icons.pause} 暫停`
-        : `${Icons.play} 播放`;
+      btnPlay.innerHTML = lastPlaying ? `${Icons.pause} 暫停` : `${Icons.play} 播放`;
     }
   }
 

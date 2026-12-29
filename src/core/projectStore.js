@@ -1,6 +1,6 @@
 import { cloneClip, getProjectDuration } from './timelineOps.js';
 
-const STORAGE_KEY = 'litecut_studio_project_v1';
+const STORAGE_KEY = 'litecut_studio_project_v2';
 const MAX_HISTORY = 50;
 
 export function createInitialTracks() {
@@ -19,7 +19,7 @@ export function createDefaultTimelineState() {
     settings: {
       resolution: '1080p', // '1080p' | '720p'
       fps: 30,
-      previewScale: 0.5, // 0.5 = 540p lightweight preview; 1.0 = 1080p crisp preview
+      previewScale: 0.35, // 0.35 = 384p ultra-smooth zero-lag preview; 0.5 = 540p; 1.0 = 1080p
     },
     tracks: createInitialTracks(),
     clips: [],
@@ -35,20 +35,26 @@ function snapshotTimeline(timeline) {
   };
 }
 
-export function createProjectStore() {
+export function createProjectStore({ skipInitialModal = false } = {}) {
   let timeline = createDefaultTimelineState();
+  let mediaPool = []; // { id, name, type, file, objectUrl, duration, width, height, thumbUrl, peaks, sizeBytes, hasAudio }
+  let missingMedia = []; // [{ id, name, type, duration, sizeBytes }] when restored from .litecut.json backup
 
-  // Runtime UI & Media Pool state (blobs/objectURLs live here, not duplicated in Undo snapshots)
-  let mediaPool = []; // { id, name, type, file, objectUrl, duration, width, height, thumbUrl, peaks, sizeBytes }
   let ui = {
+    projectInitialized: Boolean(skipInitialModal),
+    backupBound: false,
+    backupMode: 'unbound',
+    backupFileName: '',
+    lastBackupTimeLabel: '--:--',
     playhead: 0,
+    seekGeneration: 0,
     isPlaying: false,
     selectedClipId: null,
     activeTool: 'select', // 'select' ('A') | 'blade' ('B')
     snapEnabled: true,
     zoomPxPerSec: 48,
     exportModalOpen: false,
-    statusMessage: '就緒 — 預設啟用 540p 省電順暢預覽模式',
+    statusMessage: '就緒 — 預設啟用極速流暢預覽模式',
   };
 
   const undoStack = [];
@@ -61,7 +67,6 @@ export function createProjectStore() {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       try {
-        // Persist subtitle-only or project structure metadata gently
         const payload = {
           name: timeline.name,
           settings: timeline.settings,
@@ -70,7 +75,7 @@ export function createProjectStore() {
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
       } catch {
-        // Ignore quota issues cleanly
+        // ignore storage quota
       }
     }, 500);
   }
@@ -86,6 +91,7 @@ export function createProjectStore() {
     return {
       timeline,
       mediaPool,
+      missingMedia,
       ui,
       duration: getProjectDuration(timeline.clips),
       canUndo: undoStack.length > 0,
@@ -99,16 +105,50 @@ export function createProjectStore() {
     redoStack.length = 0;
   }
 
-  /**
-   * Commits an undoable timeline mutation.
-   */
+  function initializeNewProject({ name, resolution = '1080p' } = {}) {
+    undoStack.length = 0;
+    redoStack.length = 0;
+    missingMedia = [];
+    timeline = createDefaultTimelineState();
+    if (name) timeline.name = name;
+    timeline.settings.resolution = resolution;
+    ui = {
+      ...ui,
+      playhead: 0,
+      isPlaying: false,
+      selectedClipId: null,
+    };
+    schedulePersist();
+    notify('timeline');
+  }
+
+  function restoreFromBackup(payload) {
+    undoStack.length = 0;
+    redoStack.length = 0;
+    timeline = {
+      name: payload.timeline.name || '還原的剪接專案',
+      settings: {
+        resolution: '1080p',
+        fps: 30,
+        previewScale: 0.35,
+        ...(payload.timeline.settings || {}),
+      },
+      tracks: (payload.timeline.tracks || createInitialTracks()).map((t) => ({ ...t })),
+      clips: (payload.timeline.clips || []).map(cloneClip),
+    };
+
+    const existingIds = new Set(mediaPool.map((m) => m.id));
+    missingMedia = (payload.mediaDescriptors || []).filter((d) => !existingIds.has(d.id));
+    schedulePersist();
+    notify('timeline');
+  }
+
   function commitTimeline(mutator, label = '編輯時間軸') {
     pushUndoSnapshot();
     const next = snapshotTimeline(timeline);
     const result = mutator(next);
     timeline = result || next;
 
-    // Clear selection if selected clip was deleted
     if (ui.selectedClipId && !timeline.clips.some((c) => c.id === ui.selectedClipId)) {
       ui.selectedClipId = null;
     }
@@ -119,9 +159,6 @@ export function createProjectStore() {
     notify('timeline');
   }
 
-  /**
-   * Live preview during mouse drag (call recordSnapshotBeforeDrag once on pointerdown).
-   */
   function recordDragStart() {
     pushUndoSnapshot();
   }
@@ -138,10 +175,41 @@ export function createProjectStore() {
     notify(reason);
   }
 
+  /**
+   * Adds imported media to Media Pool, and automatically relinks any missing backup clips
+   * matching the imported file's name!
+   */
   function addMediaItem(item) {
+    const matchedMissing = missingMedia.filter(
+      (m) => m.name === item.name && m.type === item.type
+    );
+
+    if (matchedMissing.length > 0) {
+      const oldIds = new Set(matchedMissing.map((m) => m.id));
+      // Keep the first old ID so restored clips immediately reconnect without losing Undo
+      const primaryOldId = matchedMissing[0].id;
+      const relinkedItem = { ...item, id: primaryOldId };
+      mediaPool = [...mediaPool.filter((m) => m.id !== primaryOldId), relinkedItem];
+      missingMedia = missingMedia.filter((m) => !oldIds.has(m.id));
+
+      if (oldIds.size > 1) {
+        timeline = {
+          ...timeline,
+          clips: timeline.clips.map((c) =>
+            oldIds.has(c.mediaId) ? { ...cloneClip(c), mediaId: primaryOldId } : c
+          ),
+        };
+      }
+      ui = { ...ui, statusMessage: `已自動重新連結備份專案素材：${item.name}` };
+      notify('media');
+      notify('timeline');
+      return relinkedItem;
+    }
+
     mediaPool = [...mediaPool, item];
     ui = { ...ui, statusMessage: `已載入素材：${item.name}` };
     notify('media');
+    return item;
   }
 
   function removeMediaItem(mediaId) {
@@ -183,15 +251,17 @@ export function createProjectStore() {
     return true;
   }
 
-  function resetProject() {
+  function resetProject({ reopenSetupModal = true } = {}) {
     pushUndoSnapshot();
     timeline = createDefaultTimelineState();
+    missingMedia = [];
     ui = {
       ...ui,
+      projectInitialized: !reopenSetupModal,
       playhead: 0,
       isPlaying: false,
       selectedClipId: null,
-      statusMessage: '已建立空白專案',
+      statusMessage: reopenSetupModal ? '請設定新專案與本機備份位置' : '已重置時間軸',
     };
     schedulePersist();
     notify('timeline');
@@ -205,6 +275,8 @@ export function createProjectStore() {
   return {
     getState,
     subscribe,
+    initializeNewProject,
+    restoreFromBackup,
     commitTimeline,
     recordDragStart,
     mutateTimelineLive,

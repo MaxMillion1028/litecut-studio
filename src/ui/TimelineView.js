@@ -1,12 +1,14 @@
 import { Icons } from './icons.js';
+import { getTransitionShortLabel } from '../engine/compositor.js';
 import {
   splitClipAtTime,
   trimClipEdge,
   moveClip,
-  deleteClip,
   findSnapTime,
-  createMediaClip,
+  insertMediaSeparated,
   isClipCompatibleWithTrack,
+  addTrack,
+  removeTrack,
 } from '../core/timelineOps.js';
 
 function formatRulerSec(sec) {
@@ -33,15 +35,24 @@ export function mountTimelineView(container, store, transportActions) {
           ${Icons.trash} 刪除
         </button>
         <button id="btn-ripple-delete" class="btn btn-sm" title="漣漪刪除並將後方片段自動往前補齊空隙 (⇧+Delete)">
-          ${Icons.ripple} 漣漪刪除補齊
+          ${Icons.ripple} 漣漪刪除
         </button>
         <div class="toolbar-divider"></div>
-        <button id="btn-snap-toggle" class="btn btn-sm btn-active" title="磁吸對齊相鄰片段與播放頭 (快捷鍵 N)">
-          ${Icons.magnet} 磁吸
+        <button id="btn-add-video-track" class="btn btn-sm" title="新增一條影片畫面軌道">
+          ${Icons.plus} 影片軌
+        </button>
+        <button id="btn-add-audio-track" class="btn btn-sm" title="新增一條音訊配樂軌道">
+          ${Icons.plus} 音訊軌
+        </button>
+        <button id="btn-add-sub-track" class="btn btn-sm" title="新增一條字幕軌道">
+          ${Icons.plus} 字幕軌
         </button>
       </div>
 
       <div class="tool-group">
+        <button id="btn-snap-toggle" class="btn btn-sm btn-active" title="磁吸對齊相鄰片段與播放頭 (快捷鍵 N)">
+          ${Icons.magnet} 磁吸
+        </button>
         <button id="btn-undo" class="btn btn-sm" title="復原 (⌘+Z)" disabled>
           ${Icons.undo} 復原
         </button>
@@ -50,14 +61,18 @@ export function mountTimelineView(container, store, transportActions) {
         </button>
         <div class="toolbar-divider"></div>
         <span style="font-size:11px;color:var(--text-muted);">縮放</span>
-        <input id="rng-timeline-zoom" type="range" min="18" max="140" step="2" value="48" style="width:92px;" />
+        <input id="rng-timeline-zoom" type="range" min="18" max="140" step="2" value="48" style="width:84px;" />
       </div>
     </div>
 
     <div id="timeline-workspace" class="timeline-workspace">
       <div class="track-headers-col">
-        <div class="ruler-corner">軌道 TRACKS</div>
-        <div id="track-headers-list"></div>
+        <div class="ruler-corner">
+          <span>軌道 TRACKS</span>
+        </div>
+        <div style="flex:1;overflow:hidden;position:relative;">
+          <div id="track-headers-list"></div>
+        </div>
       </div>
 
       <div id="timeline-scroll-area" class="timeline-scroll-area">
@@ -87,10 +102,18 @@ export function mountTimelineView(container, store, transportActions) {
   const btnSplitNow = container.querySelector('#btn-split-playhead');
   const btnDelete = container.querySelector('#btn-delete-clip');
   const btnRipple = container.querySelector('#btn-ripple-delete');
+  const btnAddVideoTr = container.querySelector('#btn-add-video-track');
+  const btnAddAudioTr = container.querySelector('#btn-add-audio-track');
+  const btnAddSubTr = container.querySelector('#btn-add-sub-track');
   const btnSnap = container.querySelector('#btn-snap-toggle');
   const btnUndo = container.querySelector('#btn-undo');
   const btnRedo = container.querySelector('#btn-redo');
   const rngZoom = container.querySelector('#rng-timeline-zoom');
+
+  // Keep left track headers vertically scrolled in lockstep with track lanes
+  scrollAreaEl.addEventListener('scroll', () => {
+    headersListEl.style.transform = `translateY(${-scrollAreaEl.scrollTop}px)`;
+  });
 
   function clientXToTimelineSec(clientX) {
     const rect = innerEl.getBoundingClientRect();
@@ -99,7 +122,6 @@ export function mountTimelineView(container, store, transportActions) {
     return px / pxPerSec;
   }
 
-  // Toolbar bindings
   btnSelect.addEventListener('click', () => store.updateUI({ activeTool: 'select' }));
   btnBlade.addEventListener('click', () => store.updateUI({ activeTool: 'blade' }));
   btnSnap.addEventListener('click', () => {
@@ -108,6 +130,22 @@ export function mountTimelineView(container, store, transportActions) {
       snapEnabled: !cur,
       statusMessage: !cur ? '已開啟磁吸對齊' : '已關閉磁吸對齊',
     });
+  });
+
+  btnAddVideoTr.addEventListener('click', () => {
+    store.commitTimeline((draft) => {
+      draft.tracks = addTrack(draft.tracks, 'video');
+    }, '已新增一條影片軌道');
+  });
+  btnAddAudioTr.addEventListener('click', () => {
+    store.commitTimeline((draft) => {
+      draft.tracks = addTrack(draft.tracks, 'audio');
+    }, '已新增一條音訊軌道');
+  });
+  btnAddSubTr.addEventListener('click', () => {
+    store.commitTimeline((draft) => {
+      draft.tracks = addTrack(draft.tracks, 'subtitle');
+    }, '已新增一條字幕軌道');
   });
 
   btnSplitNow.addEventListener('click', () => transportActions.splitAtPlayhead());
@@ -138,7 +176,6 @@ export function mountTimelineView(container, store, transportActions) {
   rulerEl.addEventListener('pointerup', stopRulerScrub);
   rulerEl.addEventListener('pointercancel', stopRulerScrub);
 
-  // Blade hover guide line
   innerEl.addEventListener('pointermove', (e) => {
     const { ui } = store.getState();
     if (ui.activeTool !== 'blade') {
@@ -154,7 +191,6 @@ export function mountTimelineView(container, store, transportActions) {
     bladeGuideEl.style.display = 'none';
   });
 
-  // Click empty lane area to deselect & move playhead
   lanesListEl.addEventListener('pointerdown', (e) => {
     if (e.target.classList.contains('track-lane')) {
       store.updateUI({ selectedClipId: null });
@@ -173,7 +209,6 @@ export function mountTimelineView(container, store, transportActions) {
       const state = store.getState();
       const pxPerSec = state.ui.zoomPxPerSec || 48;
 
-      // Blade mode: click splits clip right at pointer timestamp
       if (state.ui.activeTool === 'blade') {
         let cutTime = clientXToTimelineSec(e.clientX);
         if (state.ui.snapEnabled) {
@@ -210,9 +245,7 @@ export function mountTimelineView(container, store, transportActions) {
 
       const media = state.mediaPool.find((m) => m.id === clip.mediaId);
       const maxSourceDur =
-        clip.type === 'video' || clip.type === 'audio'
-          ? media?.duration ?? Infinity
-          : Infinity;
+        clip.type === 'video' || clip.type === 'audio' ? media?.duration ?? Infinity : Infinity;
 
       const startX = e.clientX;
       const origStart = clip.startTime;
@@ -249,7 +282,6 @@ export function mountTimelineView(container, store, transportActions) {
             }
           }
 
-          // Detect cross-track hover
           const hitEls = document.elementsFromPoint(ev.clientX, ev.clientY);
           const hoveredLane = hitEls.find((el) => el.classList?.contains('track-lane'));
           const targetTrackId = hoveredLane?.dataset?.trackId || null;
@@ -298,9 +330,10 @@ export function mountTimelineView(container, store, transportActions) {
         clipEl.removeEventListener('pointermove', onMove);
         clipEl.removeEventListener('pointerup', onUp);
         clipEl.removeEventListener('pointercancel', onUp);
-        store.updateUI({
-          statusMessage: mode === 'move' ? '已移動片段位置' : '已修剪片段長度',
-        });
+        store.updateUI((prev) => ({
+          statusMessage: mode === 'move' ? '已移動片段位置（相鄰轉場已自動呼應）' : '已修剪片段長度',
+          seekGeneration: (prev.seekGeneration || 0) + 1,
+        }));
       };
 
       clipEl.addEventListener('pointermove', onMove);
@@ -311,8 +344,7 @@ export function mountTimelineView(container, store, transportActions) {
 
   function renderRuler(totalWidthPx, pxPerSec) {
     rulerEl.innerHTML = '';
-    const stepSec =
-      pxPerSec >= 90 ? 1 : pxPerSec >= 42 ? 2 : pxPerSec >= 24 ? 5 : 10;
+    const stepSec = pxPerSec >= 90 ? 1 : pxPerSec >= 42 ? 2 : pxPerSec >= 24 ? 5 : 10;
     const maxSec = Math.ceil(totalWidthPx / pxPerSec);
 
     const frag = document.createDocumentFragment();
@@ -344,7 +376,6 @@ export function mountTimelineView(container, store, transportActions) {
     const { timeline, mediaPool, ui, duration } = state;
     const pxPerSec = ui.zoomPxPerSec || 48;
 
-    // Toolbar button state
     btnSelect.classList.toggle('btn-active', ui.activeTool === 'select');
     btnBlade.classList.toggle('btn-active', ui.activeTool === 'blade');
     btnSnap.classList.toggle('btn-active', ui.snapEnabled);
@@ -361,13 +392,13 @@ export function mountTimelineView(container, store, transportActions) {
 
     renderRuler(totalWidthPx, pxPerSec);
 
-    // Track headers
+    const canDeleteTrack = timeline.tracks.length > 1;
     headersListEl.innerHTML = '';
     for (const track of timeline.tracks) {
       const h = document.createElement('div');
       h.className = 'track-header-item';
       h.innerHTML = `
-        <div class="track-label">
+        <div class="track-label" title="${track.name}">
           <span class="track-pip ${track.type}"></span>
           <span>${track.name}</span>
         </div>
@@ -376,24 +407,44 @@ export function mountTimelineView(container, store, transportActions) {
             track.type === 'audio' ? '軌道靜音' : '隱藏此軌'
           }">M</button>
           <button class="track-toggle-btn btn-lock ${track.locked ? 'active' : ''}" title="鎖定軌道防止誤觸">L</button>
+          <button class="track-toggle-btn btn-del-track" ${
+            canDeleteTrack ? '' : 'disabled'
+          } title="刪除此軌道（可按 ⌘+Z 復原）">✕</button>
         </div>
       `;
+
       h.querySelector('.btn-mute').addEventListener('click', () => {
         store.commitTimeline((draft) => {
           const t = draft.tracks.find((item) => item.id === track.id);
           if (t) t.muted = !t.muted;
         }, `已切換 ${track.name} 顯示/靜音狀態`);
       });
+
       h.querySelector('.btn-lock').addEventListener('click', () => {
         store.commitTimeline((draft) => {
           const t = draft.tracks.find((item) => item.id === track.id);
           if (t) t.locked = !t.locked;
         }, `已切換 ${track.name} 鎖定狀態`);
       });
+
+      h.querySelector('.btn-del-track').addEventListener('click', () => {
+        if (track.locked) {
+          store.updateUI({ statusMessage: '請先解除鎖定 (L) 再刪除此軌道' });
+          return;
+        }
+        store.commitTimeline((draft) => {
+          const res = removeTrack(draft.tracks, draft.clips, track.id);
+          if (res.removed) {
+            draft.tracks = res.tracks;
+            draft.clips = res.clips;
+          }
+        }, `已刪除軌道「${track.name}」（可按 ⌘+Z 復原）`);
+      });
+
       headersListEl.appendChild(h);
     }
+    headersListEl.style.transform = `translateY(${-scrollAreaEl.scrollTop}px)`;
 
-    // Track lanes & clips
     const mediaMap = new Map(mediaPool.map((m) => [m.id, m]));
     lanesListEl.innerHTML = '';
 
@@ -402,7 +453,6 @@ export function mountTimelineView(container, store, transportActions) {
       lane.className = `track-lane ${track.muted ? 'muted-lane' : ''}`;
       lane.dataset.trackId = track.id;
 
-      // Drag-and-drop from Media Pool
       lane.addEventListener('dragover', (e) => {
         e.preventDefault();
         lane.classList.add('drag-hover');
@@ -420,9 +470,9 @@ export function mountTimelineView(container, store, transportActions) {
         const media = store.getState().mediaPool.find((m) => m.id === mediaId);
         if (!media) return;
 
-        if (!isClipCompatibleWithTrack(media.type, track.type)) {
+        if (media.type !== 'video' && !isClipCompatibleWithTrack(media.type, track.type)) {
           store.updateUI({
-            statusMessage: `請將${media.type === 'audio' ? '音訊拖入 A1/A2 音軌' : '影片/圖片拖入 V1/V2 畫面軌'}`,
+            statusMessage: `請將${media.type === 'audio' ? '音訊拖入音訊軌' : '圖片拖入影片軌'}`,
           });
           return;
         }
@@ -438,15 +488,29 @@ export function mountTimelineView(container, store, transportActions) {
           if (s.snapped) dropSec = s.time;
         }
 
-        const newClip = createMediaClip({
-          trackId: track.id,
-          media,
-          startTime: dropSec,
-        });
-        store.commitTimeline((draft) => {
-          draft.clips.push(newClip);
-        }, `已將「${media.name}」放上 ${track.name}`);
-        store.updateUI({ selectedClipId: newClip.id });
+        let createdPrimaryId = null;
+        store.commitTimeline(
+          (draft) => {
+            const res = insertMediaSeparated({
+              tracks: draft.tracks,
+              clips: draft.clips,
+              media,
+              preferredTrackId: track.type === 'video' ? track.id : null,
+              startTime: dropSec,
+            });
+            draft.tracks = res.tracks;
+            draft.clips = res.clips;
+            createdPrimaryId = res.primaryClipId;
+          },
+          media.type === 'video'
+            ? `已將「${media.name}」自動分離放入影片軌與音訊軌`
+            : `已將「${media.name}」放上 ${track.name}`
+        );
+
+        store.updateUI((prev) => ({
+          selectedClipId: createdPrimaryId,
+          seekGeneration: (prev.seekGeneration || 0) + 1,
+        }));
       });
 
       const trackClips = timeline.clips.filter((c) => c.trackId === track.id);
@@ -463,10 +527,10 @@ export function mountTimelineView(container, store, transportActions) {
 
         const media = mediaMap.get(clip.mediaId);
         const peaks = media?.peaks || [];
-        const barCount = Math.min(48, Math.max(8, Math.floor(widthPx / 5)));
+        const barCount = Math.min(44, Math.max(8, Math.floor(widthPx / 6)));
 
         let waveHtml = '';
-        if ((clip.type === 'audio' || clip.type === 'video') && peaks.length > 0) {
+        if (clip.type === 'audio' && peaks.length > 0) {
           const bars = [];
           for (let i = 0; i < barCount; i++) {
             const pIdx = Math.min(peaks.length - 1, Math.floor((i / barCount) * peaks.length));
@@ -475,23 +539,30 @@ export function mountTimelineView(container, store, transportActions) {
           }
           waveHtml = `<div class="clip-wave-row">${bars.join('')}</div>`;
         } else if (clip.type === 'subtitle') {
-          waveHtml = `<div class="clip-wave-row" style="align-items:center;font-size:10px;color:rgba(255,255,255,0.82);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${
-            (clip.subtitleStyle?.text || '').replace(/</g, '&lt;')
-          }</div>`;
+          waveHtml = `<div class="clip-wave-row" style="align-items:center;font-size:10px;color:rgba(255,255,255,0.85);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${(
+            clip.subtitleStyle?.text || ''
+          ).replace(/</g, '&lt;')}</div>`;
+        } else {
+          waveHtml = `<div class="clip-wave-row" style="align-items:center;font-size:9.5px;color:rgba(255,255,255,0.62);">畫面片段</div>`;
         }
 
+        const tInType = clip.transitionIn?.type || 'none';
+        const tOutType = clip.transitionOut?.type || 'none';
         const tInW =
-          clip.transitionIn?.type && clip.transitionIn.type !== 'none'
-            ? Math.min(widthPx * 0.5, (clip.transitionIn.duration || 0) * pxPerSec)
+          tInType !== 'none'
+            ? Math.min(widthPx * 0.48, Math.max(16, (clip.transitionIn.duration || 0) * pxPerSec))
             : 0;
         const tOutW =
-          clip.transitionOut?.type && clip.transitionOut.type !== 'none'
-            ? Math.min(widthPx * 0.5, (clip.transitionOut.duration || 0) * pxPerSec)
+          tOutType !== 'none'
+            ? Math.min(widthPx * 0.48, Math.max(16, (clip.transitionOut.duration || 0) * pxPerSec))
             : 0;
 
+        const tInLabel = tInW >= 22 ? getTransitionShortLabel(tInType) : '';
+        const tOutLabel = tOutW >= 22 ? getTransitionShortLabel(tOutType) : '';
+
         clipEl.innerHTML = `
-          ${tInW > 2 ? `<div class="clip-transition-tag in" style="width:${tInW}px"></div>` : ''}
-          ${tOutW > 2 ? `<div class="clip-transition-tag out" style="width:${tOutW}px"></div>` : ''}
+          ${tInW > 2 ? `<div class="clip-transition-tag in" style="width:${tInW}px">${tInLabel}</div>` : ''}
+          ${tOutW > 2 ? `<div class="clip-transition-tag out" style="width:${tOutW}px">${tOutLabel}</div>` : ''}
           <div class="trim-handle left" title="拖曳修剪片頭入點"></div>
           <div class="clip-header">${clip.muted ? '🔇 ' : ''}${clip.name.replace(/</g, '&lt;')}</div>
           ${waveHtml}

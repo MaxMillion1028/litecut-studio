@@ -1,6 +1,9 @@
 /**
- * Multi-track Audio Engine for both low-overhead real-time preview
- * and 48kHz stereo OfflineAudioContext mastering for YouTube MP4 export.
+ * Stutter-Free Multi-Track Audio Engine.
+ * - Eliminates double-demuxing: when a separated Audio clip on A1/A2 is in sync with an active
+ *   <video> decoder in compositor, routes audio directly from that <video> element!
+ * - Eliminates currentTime micro-seek thrashing during playback so audio ringbuffers never drop out.
+ * - OfflineAudioContext 48kHz stereo master mixing for YouTube MP4 export.
  */
 export function computeInstantClipGain(clip, trackMuted, timeSec) {
   if (trackMuted || clip.muted) return 0;
@@ -21,14 +24,29 @@ export function computeInstantClipGain(clip, trackMuted, timeSec) {
   return baseVol * factor;
 }
 
+function ensureOffscreenAudioHost() {
+  if (typeof document === 'undefined') return null;
+  let host = document.getElementById('litecut-offscreen-decoders');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'litecut-offscreen-decoders';
+    host.style.cssText =
+      'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;overflow:hidden;';
+    document.body.appendChild(host);
+  }
+  return host;
+}
+
 export function createAudioEngine() {
-  const POOL_SIZE = 4; // Covers V1/V2 audio + A1/A2 BGM tracks simultaneously
+  const POOL_SIZE = 4;
+  const domHost = ensureOffscreenAudioHost();
   let liveCtx = null;
 
   const slots = Array.from({ length: POOL_SIZE }, () => {
     const el = document.createElement('audio');
     el.preload = 'auto';
     el.crossOrigin = 'anonymous';
+    if (domHost) domHost.appendChild(el);
     return {
       el,
       clipId: null,
@@ -36,6 +54,8 @@ export function createAudioEngine() {
       sourceNode: null,
       gainNode: null,
       lastUsed: 0,
+      lastSeekGen: -1,
+      lastSeekWallMs: 0,
     };
   });
 
@@ -53,25 +73,42 @@ export function createAudioEngine() {
     return liveCtx;
   }
 
-  function ensureSlotWebAudio(slot) {
+  function ensureElementWebAudio(holder, el) {
     const ctx = ensureLiveContext();
-    if (!ctx || slot.gainNode) return;
+    if (!ctx || holder.audioGainNode || holder.gainNode) return;
     try {
-      slot.sourceNode = ctx.createMediaElementSource(slot.el);
-      slot.gainNode = ctx.createGain();
-      slot.sourceNode.connect(slot.gainNode);
-      slot.gainNode.connect(ctx.destination);
-      slot.el.volume = 1;
+      const src = ctx.createMediaElementSource(el);
+      const gain = ctx.createGain();
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      el.volume = 1;
+      holder.audioSourceNode = src;
+      holder.audioGainNode = gain;
+      holder.sourceNode = src;
+      holder.gainNode = gain;
     } catch {
-      // Fallback to element.volume (0..1) if MediaElementSource fails
+      // Fallback to element.volume
     }
   }
 
-  function acquireSlot(clip, media) {
+  function applyGainSmooth(holder, el, gainValue) {
+    const g = Math.max(0, Math.min(2, gainValue));
+    const gainNode = holder.audioGainNode || holder.gainNode;
+    if (gainNode && liveCtx) {
+      gainNode.gain.setTargetAtTime(g, liveCtx.currentTime, 0.018);
+    } else {
+      el.volume = Math.max(0, Math.min(1, g));
+    }
+  }
+
+  function acquireAudioSlot(clip, media) {
     tick += 1;
     let slot = slots.find((s) => s.clipId === clip.id && s.mediaId === media.id);
+    let reassigned = false;
     if (!slot) {
+      reassigned = true;
       slot =
+        slots.find((s) => !s.clipId && s.mediaId === media.id) ||
         slots.find((s) => !s.clipId) ||
         [...slots].sort((a, b) => a.lastUsed - b.lastUsed)[0];
       if (slot.mediaId !== media.id) {
@@ -82,25 +119,34 @@ export function createAudioEngine() {
       slot.clipId = clip.id;
     }
     slot.lastUsed = tick;
-    return slot;
+    return { slot, reassigned };
   }
 
-  function syncPreviewAudio(timeline, mediaPool, timeSec, isPlaying) {
+  /**
+   * Synchronizes real-time preview audio across all active audio clips (and any legacy unsplit video clips).
+   * Shares active <video> decoders from compositor whenever mediaId + sourceTime match!
+   */
+  function syncPreviewAudio(timeline, mediaPool, timeSec, isPlaying, compositor, seekGeneration = 0) {
+    const allVideoSlots = compositor ? compositor.getAllVideoSlots() : [];
+
     if (!isPlaying) {
-      pauseAll();
+      pauseAll(allVideoSlots);
       return;
     }
 
     ensureLiveContext();
     const mediaMap = new Map(mediaPool.map((m) => [m.id, m]));
     const trackMap = new Map(timeline.tracks.map((t) => [t.id, t]));
+    const activeVideoSlots = compositor ? compositor.getActiveVideoSlots() : [];
+    const claimedVideoSlots = new Set();
 
+    // Only play 'audio' clips (since videos split their audio onto A-tracks!).
     const activeAudioClips = timeline.clips.filter((c) => {
-      if (c.type !== 'video' && c.type !== 'audio') return false;
+      if (c.type !== 'audio') return false;
       return timeSec >= c.startTime && timeSec < c.startTime + c.duration;
     });
 
-    const usedSlots = new Set();
+    const usedAudioSlots = new Set();
 
     for (const clip of activeAudioClips) {
       const media = mediaMap.get(clip.mediaId);
@@ -108,62 +154,108 @@ export function createAudioEngine() {
       if (!media || !track) continue;
 
       const gain = computeInstantClipGain(clip, track.muted, timeSec);
-      const slot = acquireSlot(clip, media);
-      usedSlots.add(slot);
-      ensureSlotWebAudio(slot);
-
       const targetTime = Math.max(0, (clip.sourceOffset || 0) + (timeSec - clip.startTime));
-      if (Math.abs(slot.el.currentTime - targetTime) > 0.25) {
-        try {
-          slot.el.currentTime = targetTime;
-        } catch {
-          // ignore before metadata ready
+
+      // Check if compositor is ALREADY decoding this exact video file at this exact sourceTime!
+      if (media.type === 'video') {
+        const sharedVSlot = activeVideoSlots.find(
+          (vs) =>
+            !claimedVideoSlots.has(vs) &&
+            vs.mediaId === media.id &&
+            Math.abs(vs.targetSourceTime - targetTime) < 0.09
+        );
+
+        if (sharedVSlot) {
+          claimedVideoSlots.add(sharedVSlot);
+          ensureElementWebAudio(sharedVSlot, sharedVSlot.el);
+          sharedVSlot.el.muted = gain <= 0.0002;
+          applyGainSmooth(sharedVSlot, sharedVSlot.el, gain);
+          continue;
         }
       }
 
-      if (slot.gainNode && liveCtx) {
-        slot.gainNode.gain.setTargetAtTime(gain, liveCtx.currentTime, 0.02);
-      } else {
-        slot.el.volume = Math.max(0, Math.min(1, gain));
+      // Standalone audio file (.mp3/.wav/.m4a) OR unlinked/slipped video audio clip
+      const { slot, reassigned } = acquireAudioSlot(clip, media);
+      usedAudioSlots.add(slot);
+      ensureElementWebAudio(slot, slot.el);
+
+      const now = performance.now();
+      const explicitSeek = slot.lastSeekGen !== seekGeneration || reassigned;
+
+      if (explicitSeek) {
+        slot.lastSeekGen = seekGeneration;
+        slot.lastSeekWallMs = now;
+        if (Math.abs(slot.el.currentTime - targetTime) > 0.06) {
+          try {
+            slot.el.currentTime = targetTime;
+          } catch {
+            // ignore before metadata
+          }
+        }
+      } else if (
+        !slot.el.seeking &&
+        slot.el.readyState >= 2 &&
+        now - slot.lastSeekWallMs > 950 &&
+        Math.abs(slot.el.currentTime - targetTime) > 0.85
+      ) {
+        slot.lastSeekWallMs = now;
+        try {
+          slot.el.currentTime = targetTime;
+        } catch {
+          // ignore
+        }
       }
+
+      applyGainSmooth(slot, slot.el, gain);
 
       if (slot.el.paused && gain > 0.0001) {
         slot.el.play().catch(() => {});
       }
     }
 
+    // Mute any unclaimed <video> decoders so visual-only video clips never leak audio
+    for (const vs of allVideoSlots) {
+      if (!claimedVideoSlots.has(vs)) {
+        vs.el.muted = true;
+        if (vs.audioGainNode && liveCtx) {
+          vs.audioGainNode.gain.setTargetAtTime(0, liveCtx.currentTime, 0.01);
+        }
+      }
+    }
+
+    // Pause unused <audio> slots
     for (const slot of slots) {
-      if (!usedSlots.has(slot)) {
+      if (!usedAudioSlots.has(slot)) {
         if (!slot.el.paused) slot.el.pause();
         slot.clipId = null;
       }
     }
   }
 
-  function pauseAll() {
+  function pauseAll(videoSlots = []) {
     for (const slot of slots) {
       if (!slot.el.paused) slot.el.pause();
+    }
+    for (const vs of videoSlots) {
+      vs.el.muted = true;
     }
   }
 
   /**
-   * Renders the entire timeline's multi-track audio mix offline at 48kHz stereo
-   * (YouTube recommended audio sample rate) with exact volume and fade-in/out ramps.
+   * Renders 48kHz stereo master mix offline for YouTube MP4 export.
+   * Mixes all unmuted 'audio' track clips (including separated video audio + BGM).
    */
   async function renderOfflineMasterMix(timeline, mediaPool, totalDurationSec, sampleRate = 48000) {
     const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const totalFrames = Math.max(1, Math.ceil(totalDurationSec * sampleRate));
-
-    if (!OfflineCtx) {
-      return null;
-    }
+    if (!OfflineCtx) return null;
 
     const offline = new OfflineCtx(2, totalFrames, sampleRate);
     const trackMap = new Map(timeline.tracks.map((t) => [t.id, t]));
     const mediaMap = new Map(mediaPool.map((m) => [m.id, m]));
 
     const playableClips = timeline.clips.filter((c) => {
-      if (c.type !== 'video' && c.type !== 'audio') return false;
+      if (c.type !== 'audio') return false;
       const track = trackMap.get(c.trackId);
       if (!track || track.muted || c.muted || (c.volume ?? 1) <= 0.001) return false;
       return c.duration > 0 && c.startTime < totalDurationSec;
@@ -173,7 +265,6 @@ export function createAudioEngine() {
       return await offline.startRendering();
     }
 
-    // Decode each distinct media file at most once
     const decodedBuffers = new Map();
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const decodeHelper = AudioCtx ? new AudioCtx({ sampleRate }) : null;
@@ -188,7 +279,6 @@ export function createAudioEngine() {
           const buf = await (decodeHelper || offline).decodeAudioData(raw.slice(0));
           decodedBuffers.set(clip.mediaId, buf);
         } catch {
-          // Video clip with no audio stream (silent video) -> safely mark null
           decodedBuffers.set(clip.mediaId, null);
         }
       }
@@ -202,7 +292,6 @@ export function createAudioEngine() {
       }
     }
 
-    // Gentle master ceiling limiter (-0.8 dB) so 200% volume boosts never distort harshly
     const limiter = offline.createDynamicsCompressor();
     limiter.threshold.setValueAtTime(-1.0, 0);
     limiter.knee.setValueAtTime(3.0, 0);
@@ -250,10 +339,6 @@ export function createAudioEngine() {
     return await offline.startRendering();
   }
 
-  /**
-   * Builds a real-time audio graph routed into a MediaStreamAudioDestinationNode
-   * for the Safari MediaRecorder fallback path.
-   */
   function createLiveMixStreamForFallback(audioBuffer) {
     const ctx = ensureLiveContext();
     if (!ctx || !audioBuffer) return null;
@@ -261,7 +346,17 @@ export function createAudioEngine() {
     const src = ctx.createBufferSource();
     src.buffer = audioBuffer;
     src.connect(dest);
-    return { stream: dest.stream, start: () => src.start(), stop: () => { try { src.stop(); } catch {} } };
+    return {
+      stream: dest.stream,
+      start: () => src.start(),
+      stop: () => {
+        try {
+          src.stop();
+        } catch {
+          // ignore
+        }
+      },
+    };
   }
 
   return {

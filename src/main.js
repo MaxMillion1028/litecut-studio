@@ -1,5 +1,6 @@
 import { Icons } from './ui/icons.js';
 import { createProjectStore } from './core/projectStore.js';
+import { createBackupManager } from './core/backupManager.js';
 import { splitClipAtTime, deleteClip } from './core/timelineOps.js';
 import { createCompositor } from './engine/compositor.js';
 import { createAudioEngine } from './engine/audioEngine.js';
@@ -8,10 +9,12 @@ import { mountMonitorView } from './ui/MonitorView.js';
 import { mountInspectorView } from './ui/InspectorView.js';
 import { mountTimelineView } from './ui/TimelineView.js';
 import { mountExportModalView } from './ui/ExportModalView.js';
+import { mountProjectSetupModalView } from './ui/ProjectSetupModalView.js';
 
 function bootstrapApp() {
   const appRoot = document.getElementById('app');
   const store = createProjectStore();
+  const backupManager = createBackupManager(store);
   const compositor = createCompositor();
   const audioEngine = createAudioEngine();
 
@@ -32,13 +35,16 @@ function bootstrapApp() {
       <div class="topbar-center">
         <div class="status-badge" title="即時狀態列">
           <span class="status-dot"></span>
-          <span id="topbar-status-text">就緒 — M1 輕量硬體加速剪接模式</span>
+          <span id="topbar-status-text">請先完成專案與自動備份設定</span>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <button id="btn-reset-project" class="btn btn-sm btn-subtle" title="清空目前時間軸重新開始">
-          開新專案
+        <button id="btn-backup-now" class="btn btn-sm" title="立即將目前進度備份至綁定的本機檔案 (⌘+S) • 系統亦每 15 分鐘自動備份">
+          自動備份：<span id="backup-time-pill">未綁定</span>
+        </button>
+        <button id="btn-reset-project" class="btn btn-sm btn-subtle" title="切換或建立新專案與備份檔">
+          新專案
         </button>
         <button id="btn-open-export" class="btn btn-deliver" title="輸出 YouTube 1080p / 720p MP4 影片">
           ${Icons.youtube} 輸出 YouTube 影片
@@ -55,25 +61,36 @@ function bootstrapApp() {
     <section id="pane-timeline" class="timeline-panel" aria-label="多軌剪接時間軸"></section>
   `;
 
-  // Playback & Transport Controller
   let rafId = null;
   let lastFrameWall = 0;
+  let lastCanvasPaintWall = 0;
 
-  function renderCurrentFrame() {
+  function renderCurrentFrame(forcePaint = true) {
     const state = store.getState();
-    compositor.renderPreviewFrame(
-      monitor.canvas,
-      state.timeline,
-      state.mediaPool,
-      state.ui.playhead,
-      state.ui.isPlaying,
-      state.ui.selectedClipId
-    );
+    const now = performance.now();
+
+    // During live playback, pace canvas blits at ~30fps to cut M1 Retina GPU load in half
+    // while keeping WebAudio gain envelopes synced every tick!
+    if (!state.ui.isPlaying || forcePaint || now - lastCanvasPaintWall >= 30) {
+      lastCanvasPaintWall = now;
+      compositor.renderPreviewFrame(
+        monitor.canvas,
+        state.timeline,
+        state.mediaPool,
+        state.ui.playhead,
+        state.ui.isPlaying,
+        state.ui.selectedClipId,
+        state.ui.seekGeneration || 0
+      );
+    }
+
     audioEngine.syncPreviewAudio(
       state.timeline,
       state.mediaPool,
       state.ui.playhead,
-      state.ui.isPlaying
+      state.ui.isPlaying,
+      compositor,
+      state.ui.seekGeneration || 0
     );
   }
 
@@ -83,7 +100,7 @@ function bootstrapApp() {
       rafId = null;
     }
     compositor.pauseAll();
-    audioEngine.pauseAll();
+    audioEngine.pauseAll(compositor.getAllVideoSlots());
     if (store.getState().ui.isPlaying) {
       store.updateUI({ isPlaying: false });
     }
@@ -93,8 +110,18 @@ function bootstrapApp() {
     const state = store.getState();
     if (!state.ui.isPlaying) return;
 
-    const dt = Math.min(0.1, Math.max(0, (now - lastFrameWall) / 1000));
+    let dt = Math.min(0.08, Math.max(0, (now - lastFrameWall) / 1000));
     lastFrameWall = now;
+
+    // Wait for hardware video decoder if an active video slot is mid-seek or cold-starting
+    // so wall-clock never runs ahead and causes audio/video seek-stutter!
+    const activeVSlots = compositor.getActiveVideoSlots();
+    const anyBuffering = activeVSlots.some(
+      (s) => s.el.seeking || (s.el.readyState > 0 && s.el.readyState < 2)
+    );
+    if (anyBuffering) {
+      dt = 0;
+    }
 
     const endDur = Math.max(0.1, state.duration);
     const nextTime = state.ui.playhead + dt;
@@ -102,30 +129,36 @@ function bootstrapApp() {
     if (nextTime >= endDur) {
       store.updateUI({ playhead: endDur, isPlaying: false }, 'playhead');
       compositor.pauseAll();
-      audioEngine.pauseAll();
-      renderCurrentFrame();
+      audioEngine.pauseAll(compositor.getAllVideoSlots());
+      renderCurrentFrame(true);
       return;
     }
 
     store.updateUI({ playhead: nextTime }, 'playhead');
-    renderCurrentFrame();
+    renderCurrentFrame(false);
     rafId = requestAnimationFrame(playbackTick);
   }
 
   const transportActions = {
     seekTo(timeSec) {
       const clamped = Math.max(0, Number.isFinite(timeSec) ? timeSec : 0);
-      store.updateUI({ playhead: clamped }, 'playhead');
-      renderCurrentFrame();
+      store.updateUI(
+        (prev) => ({
+          playhead: clamped,
+          seekGeneration: (prev.seekGeneration || 0) + 1,
+        }),
+        'playhead'
+      );
+      renderCurrentFrame(true);
     },
 
     togglePlay() {
       const state = store.getState();
-      if (state.ui.exportModalOpen) return;
+      if (!state.ui.projectInitialized || state.ui.exportModalOpen) return;
 
       if (state.ui.isPlaying) {
         stopPlayback();
-        renderCurrentFrame();
+        renderCurrentFrame(true);
         return;
       }
 
@@ -135,11 +168,14 @@ function bootstrapApp() {
       }
 
       audioEngine.ensureLiveContext();
-      if (state.ui.playhead >= state.duration - 0.04) {
-        store.updateUI({ playhead: 0 }, 'playhead');
-      }
-      store.updateUI({ isPlaying: true });
+      const restartAtZero = state.ui.playhead >= state.duration - 0.04;
+      store.updateUI((prev) => ({
+        playhead: restartAtZero ? 0 : prev.playhead,
+        isPlaying: true,
+        seekGeneration: (prev.seekGeneration || 0) + 1,
+      }));
       lastFrameWall = performance.now();
+      renderCurrentFrame(true);
       rafId = requestAnimationFrame(playbackTick);
     },
 
@@ -148,8 +184,14 @@ function bootstrapApp() {
       const state = store.getState();
       const fps = state.timeline.settings.fps || 30;
       const next = Math.max(0, state.ui.playhead + deltaFrames / fps);
-      store.updateUI({ playhead: next }, 'playhead');
-      renderCurrentFrame();
+      store.updateUI(
+        (prev) => ({
+          playhead: next,
+          seekGeneration: (prev.seekGeneration || 0) + 1,
+        }),
+        'playhead'
+      );
+      renderCurrentFrame(true);
     },
 
     splitAtPlayhead() {
@@ -159,7 +201,6 @@ function bootstrapApp() {
         state.timeline.tracks.filter((tr) => tr.locked).map((tr) => tr.id)
       );
 
-      // Prefer splitting selected clip if playhead intersects it; otherwise split all unlocked clips under playhead
       const selected = state.timeline.clips.find((c) => c.id === state.ui.selectedClipId);
       const targets =
         selected &&
@@ -212,7 +253,6 @@ function bootstrapApp() {
     },
   };
 
-  // Mount all 4 DaVinci Studio panes + YouTube Deliver modal
   mountMediaPoolView(document.getElementById('pane-media-pool'), store);
   const monitor = mountMonitorView(
     document.getElementById('pane-monitor'),
@@ -223,10 +263,12 @@ function bootstrapApp() {
   mountInspectorView(document.getElementById('pane-inspector'), store);
   mountTimelineView(document.getElementById('pane-timeline'), store, transportActions);
   mountExportModalView(document.body, store, compositor, audioEngine);
+  mountProjectSetupModalView(document.body, store, backupManager);
 
-  // Topbar controls
   const inpProjName = document.getElementById('inp-project-name');
   const statusEl = document.getElementById('topbar-status-text');
+  const backupPillEl = document.getElementById('backup-time-pill');
+  const btnBackupNow = document.getElementById('btn-backup-now');
 
   inpProjName.addEventListener('change', () => {
     store.commitTimeline((draft) => {
@@ -234,10 +276,22 @@ function bootstrapApp() {
     }, '已更新專案名稱');
   });
 
+  btnBackupNow.addEventListener('click', async () => {
+    if (!store.getState().ui.backupBound) {
+      try {
+        await backupManager.bindNewBackupFileHandle(store.getState().timeline.name);
+      } catch {
+        // ignore user cancel
+      }
+      return;
+    }
+    await backupManager.performBackup('manual');
+  });
+
   document.getElementById('btn-reset-project').addEventListener('click', () => {
     stopPlayback();
-    store.resetProject();
-    renderCurrentFrame();
+    store.resetProject({ reopenSetupModal: true });
+    renderCurrentFrame(true);
   });
 
   document.getElementById('btn-open-export').addEventListener('click', () => {
@@ -245,28 +299,53 @@ function bootstrapApp() {
     store.updateUI({ exportModalOpen: true });
   });
 
-  store.subscribe((state, reason) => {
+  // Protect against accidental tab close while editing
+  window.addEventListener('beforeunload', (e) => {
+    const st = store.getState();
+    if (st.ui.projectInitialized && st.timeline.clips.length > 0) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
+  store.subscribe((state) => {
     statusEl.textContent = state.ui.statusMessage;
+    if (state.ui.backupBound) {
+      backupPillEl.textContent = `${state.ui.lastBackupTimeLabel} (每15分)`;
+      btnBackupNow.classList.add('btn-active');
+      btnBackupNow.title = `備份檔案：${state.ui.backupFileName}（點擊立即備份，或按 ⌘+S）`;
+    } else {
+      backupPillEl.textContent = '點此綁定';
+      btnBackupNow.classList.remove('btn-active');
+    }
+
     if (document.activeElement !== inpProjName) {
       inpProjName.value = state.timeline.name;
     }
     if (!state.ui.isPlaying && !state.ui.exportModalOpen) {
-      renderCurrentFrame();
+      renderCurrentFrame(true);
     }
   });
 
-  // DaVinci Resolve MacBook Pro Keyboard Shortcuts
   window.addEventListener('keydown', (e) => {
+    const state = store.getState();
+    if (!state.ui.projectInitialized) return;
+
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      backupManager.performBackup('manual');
+      return;
+    }
+
     const tag = (e.target?.tagName || '').toLowerCase();
     const isTyping =
       tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable;
     if (isTyping) return;
-    if (store.getState().ui.exportModalOpen) {
+    if (state.ui.exportModalOpen) {
       if (e.key === 'Escape') store.updateUI({ exportModalOpen: false });
       return;
     }
-
-    const mod = e.metaKey || e.ctrlKey;
 
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
@@ -293,7 +372,10 @@ function bootstrapApp() {
     }
 
     if (e.key.toLowerCase() === 'b' && !mod) {
-      store.updateUI({ activeTool: 'blade', statusMessage: '已切換至剃刀切割工具 (B) — 點擊片段即可切開' });
+      store.updateUI({
+        activeTool: 'blade',
+        statusMessage: '已切換至剃刀切割工具 (B) — 點擊片段即可切開',
+      });
       return;
     }
 
@@ -321,7 +403,7 @@ function bootstrapApp() {
     }
   });
 
-  renderCurrentFrame();
+  renderCurrentFrame(true);
 }
 
 bootstrapApp();

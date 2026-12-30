@@ -15,7 +15,7 @@ function formatShortDuration(sec) {
   return `${m}:${String(rem).padStart(2, '0')}`;
 }
 
-export function mountMediaPoolView(container, store) {
+export function mountMediaPoolView(container, store, backupManager = null) {
   container.innerHTML = `
     <div class="panel-header">
       <span class="panel-title">媒體池 MEDIA POOL</span>
@@ -42,7 +42,7 @@ export function mountMediaPoolView(container, store) {
 
       <div id="media-dropzone" class="dropzone" role="button" tabindex="0" aria-label="拖放影片、音訊或圖片至此">
         <div class="dropzone-title">拖放本機影片 / 音樂 / 圖片</div>
-        <div class="dropzone-hint">極速載入不卡頓 • 影片放入軌道自動分離畫面軌與音訊軌</div>
+        <div class="dropzone-hint">極速載入 • 自動綁定至本機備份保險箱免重連</div>
       </div>
 
       <div id="missing-media-banner" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:6px;background:rgba(242,169,59,0.12);border:1px solid rgba(242,169,59,0.4);font-size:11.5px;color:var(--text-primary);"></div>
@@ -59,17 +59,22 @@ export function mountMediaPoolView(container, store) {
   const missingBanner = container.querySelector('#missing-media-banner');
   const listEl = container.querySelector('#media-list');
 
-  async function handleFiles(fileList) {
+  async function handleFiles(fileList, fileHandles = []) {
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
 
-    store.updateUI({ statusMessage: `正在快速載入 ${files.length} 個本機檔案...` });
+    store.updateUI({ statusMessage: `正在快速載入並綁定 ${files.length} 個本機素材...` });
     let addedCount = 0;
 
-    for (const file of files) {
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
       try {
         const item = await loadLocalMediaFile(file);
-        store.addMediaItem(item);
+        if (fileHandles[i]) item.fileHandle = fileHandles[i];
+        const savedItem = store.addMediaItem(item);
+        if (backupManager?.persistMediaItem) {
+          await backupManager.persistMediaItem(savedItem);
+        }
         addedCount += 1;
       } catch (err) {
         store.updateUI({ statusMessage: err.message || '讀取檔案失敗' });
@@ -78,7 +83,7 @@ export function mountMediaPoolView(container, store) {
 
     if (addedCount > 0) {
       store.updateUI({
-        statusMessage: `成功載入 ${addedCount} 個素材（加入時間軸時影片將自動分離為畫面軌與音軌）`,
+        statusMessage: `成功載入並綁定 ${addedCount} 個素材（自動存檔已連結素材，下次開啟免重新拖入）`,
       });
     }
   }
@@ -158,9 +163,16 @@ export function mountMediaPoolView(container, store) {
     store.updateUI({ statusMessage: '正在建立範例剪接專案...' });
     try {
       const { scene1, scene2, bgm } = await generateDemoAssets();
-      store.addMediaItem(scene1);
-      store.addMediaItem(scene2);
-      store.addMediaItem(bgm);
+      const s1Item = store.addMediaItem(scene1);
+      const s2Item = store.addMediaItem(scene2);
+      const bgmItem = store.addMediaItem(bgm);
+      if (backupManager?.persistMediaItem) {
+        await Promise.all([
+          backupManager.persistMediaItem(s1Item),
+          backupManager.persistMediaItem(s2Item),
+          backupManager.persistMediaItem(bgmItem),
+        ]);
+      }
 
       let firstSubId = null;
       store.commitTimeline((draft) => {

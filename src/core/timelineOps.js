@@ -35,6 +35,9 @@ export function getProjectDuration(clips) {
 export function cloneClip(clip) {
   return {
     ...clip,
+    crop: clip.crop
+      ? { ...clip.crop }
+      : { top: 0, bottom: 0, left: 0, right: 0 },
     transitionIn: clip.transitionIn ? { ...clip.transitionIn } : { type: 'none', duration: 0.6 },
     transitionOut: clip.transitionOut ? { ...clip.transitionOut } : { type: 'none', duration: 0.6 },
     subtitleStyle: clip.subtitleStyle ? { ...clip.subtitleStyle } : undefined,
@@ -66,6 +69,7 @@ export function createSubtitleClip({
     duration: Math.max(MIN_CLIP_DURATION, Number(duration.toFixed(3))),
     sourceOffset: 0,
     fitMode: 'contain',
+    crop: { top: 0, bottom: 0, left: 0, right: 0 },
     volume: 1,
     muted: false,
     fadeIn: 0,
@@ -81,6 +85,12 @@ export function createSubtitleClip({
       strokeEnabled: true,
       strokeColor: '#101216',
       strokeWidth: 7,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowOpacity: 0.72,
+      shadowBlur: 8,
+      shadowOffsetX: 3,
+      shadowOffsetY: 4,
       x: 0.5,
       y: 0.86,
       align: 'center',
@@ -117,6 +127,7 @@ export function createMediaClip({
     duration: finalDuration,
     sourceOffset: 0,
     fitMode: 'contain', // 'contain' | 'cover'
+    crop: { top: 0, bottom: 0, left: 0, right: 0 },
     volume: 1.0,
     muted: false,
     fadeIn: 0,

@@ -64,16 +64,22 @@ function bootstrapApp() {
   let rafId = null;
   let lastFrameWall = 0;
   let lastCanvasPaintWall = 0;
+  let currentlyInTransition = false;
 
   function renderCurrentFrame(forcePaint = true) {
     const state = store.getState();
     const now = performance.now();
 
-    // During live playback, pace canvas blits at ~30fps to cut M1 Retina GPU load in half
-    // while keeping WebAudio gain envelopes synced every tick!
-    if (!state.ui.isPlaying || forcePaint || now - lastCanvasPaintWall >= 30) {
+    // Boost canvas blits to full 60fps during transitions so push/wipe/iris/zoom motion glides smoothly,
+    // while pacing steady normal clips at ~30fps to save M1 Retina GPU bandwidth!
+    if (
+      !state.ui.isPlaying ||
+      forcePaint ||
+      currentlyInTransition ||
+      now - lastCanvasPaintWall >= 30
+    ) {
       lastCanvasPaintWall = now;
-      compositor.renderPreviewFrame(
+      const res = compositor.renderPreviewFrame(
         monitor.canvas,
         state.timeline,
         state.mediaPool,
@@ -82,6 +88,7 @@ function bootstrapApp() {
         state.ui.selectedClipId,
         state.ui.seekGeneration || 0
       );
+      currentlyInTransition = Boolean(res?.inTransition);
     }
 
     audioEngine.syncPreviewAudio(
@@ -99,6 +106,7 @@ function bootstrapApp() {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
+    currentlyInTransition = false;
     compositor.pauseAll();
     audioEngine.pauseAll(compositor.getAllVideoSlots());
     if (store.getState().ui.isPlaying) {
@@ -110,16 +118,16 @@ function bootstrapApp() {
     const state = store.getState();
     if (!state.ui.isPlaying) return;
 
-    let dt = Math.min(0.08, Math.max(0, (now - lastFrameWall) / 1000));
+    let dt = Math.min(0.06, Math.max(0, (now - lastFrameWall) / 1000));
     lastFrameWall = now;
 
-    // Wait for hardware video decoder if an active video slot is mid-seek or cold-starting
-    // so wall-clock never runs ahead and causes audio/video seek-stutter!
+    // Only wait for buffering when NOT inside a transition and ALL active decoders are still cold-loading (< readyState 2)
     const activeVSlots = compositor.getActiveVideoSlots();
-    const anyBuffering = activeVSlots.some(
-      (s) => s.el.seeking || (s.el.readyState > 0 && s.el.readyState < 2)
-    );
-    if (anyBuffering) {
+    if (
+      !currentlyInTransition &&
+      activeVSlots.length > 0 &&
+      activeVSlots.every((s) => s.el.readyState > 0 && s.el.readyState < 2)
+    ) {
       dt = 0;
     }
 
@@ -253,7 +261,7 @@ function bootstrapApp() {
     },
   };
 
-  mountMediaPoolView(document.getElementById('pane-media-pool'), store);
+  mountMediaPoolView(document.getElementById('pane-media-pool'), store, backupManager);
   const monitor = mountMonitorView(
     document.getElementById('pane-monitor'),
     store,

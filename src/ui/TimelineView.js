@@ -21,11 +21,11 @@ export function mountTimelineView(container, store, transportActions) {
   container.innerHTML = `
     <div class="timeline-toolbar">
       <div class="tool-group">
-        <button id="tool-select" class="btn btn-sm btn-active" title="選取與修剪模式 (快捷鍵 A)">
+        <button id="tool-select" class="btn btn-sm btn-active" title="選取、跨軌道拖曳與拉長拉短修剪模式 (快捷鍵 A)">
           ${Icons.cursor} 選取修剪 (A)
         </button>
-        <button id="tool-blade" class="btn btn-sm" title="剃刀切割工具 — 點擊片段任意處切開 (快捷鍵 B)">
-          ${Icons.blade} 剃刀切割 (B)
+        <button id="tool-blade" class="btn btn-sm" title="剃刀切割工具 — 點擊片段任意處自由裁剪切開 (快捷鍵 B)">
+          ${Icons.blade} 剃刀裁剪 (B)
         </button>
         <div class="toolbar-divider"></div>
         <button id="btn-split-playhead" class="btn btn-sm" title="在目前紅色播放頭位置切開片段 (⌘+B)">
@@ -110,7 +110,8 @@ export function mountTimelineView(container, store, transportActions) {
   const btnRedo = container.querySelector('#btn-redo');
   const rngZoom = container.querySelector('#rng-timeline-zoom');
 
-  // Keep left track headers vertically scrolled in lockstep with track lanes
+  let activeDragInfo = null; // Tracks live drag session across DOM re-renders!
+
   scrollAreaEl.addEventListener('scroll', () => {
     headersListEl.style.transform = `translateY(${-scrollAreaEl.scrollTop}px)`;
   });
@@ -158,23 +159,23 @@ export function mountTimelineView(container, store, transportActions) {
     store.updateUI({ zoomPxPerSec: Number(rngZoom.value) });
   });
 
-  // Ruler scrubbing
+  // Ruler scrubbing via window pointer events
   let scrubbingRuler = false;
   rulerEl.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     scrubbingRuler = true;
-    rulerEl.setPointerCapture(e.pointerId);
     transportActions.seekTo(clientXToTimelineSec(e.clientX));
   });
-  rulerEl.addEventListener('pointermove', (e) => {
+  window.addEventListener('pointermove', (e) => {
     if (!scrubbingRuler) return;
     transportActions.seekTo(clientXToTimelineSec(e.clientX));
   });
-  const stopRulerScrub = () => {
+  window.addEventListener('pointerup', () => {
     scrubbingRuler = false;
-  };
-  rulerEl.addEventListener('pointerup', stopRulerScrub);
-  rulerEl.addEventListener('pointercancel', stopRulerScrub);
+  });
+  window.addEventListener('pointercancel', () => {
+    scrubbingRuler = false;
+  });
 
   innerEl.addEventListener('pointermove', (e) => {
     const { ui } = store.getState();
@@ -198,11 +199,158 @@ export function mountTimelineView(container, store, transportActions) {
     }
   });
 
+  /**
+   * Finds which track lane corresponds to clientY by geometric bounding boxes,
+   * working reliably even when pointer moves fast across tracks!
+   */
+  function resolveHoveredCompatibleTrackId(clientY, clipType, tracks) {
+    const laneEls = lanesListEl.querySelectorAll('.track-lane');
+    for (const laneEl of laneEls) {
+      const r = laneEl.getBoundingClientRect();
+      if (clientY >= r.top && clientY <= r.bottom) {
+        const trId = laneEl.dataset.trackId;
+        const tr = tracks.find((t) => t.id === trId);
+        if (tr && !tr.locked && isClipCompatibleWithTrack(clipType, tr.type)) {
+          return trId;
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // Global window pointermove / pointerup so DOM updates NEVER interrupt clip dragging or edge trimming!
+  window.addEventListener('pointermove', (ev) => {
+    if (!activeDragInfo) return;
+    ev.preventDefault();
+
+    const curState = store.getState();
+    const curPx = curState.ui.zoomPxPerSec || 48;
+    const deltaSec = (ev.clientX - activeDragInfo.startX) / curPx;
+    const snapThresh = 9 / curPx;
+
+    // Gentle horizontal auto-scroll when dragging near right/left viewport edge
+    const scrollRect = scrollAreaEl.getBoundingClientRect();
+    if (ev.clientX > scrollRect.right - 36) {
+      scrollAreaEl.scrollLeft += 14;
+    } else if (ev.clientX < scrollRect.left + 24 && scrollAreaEl.scrollLeft > 0) {
+      scrollAreaEl.scrollLeft = Math.max(0, scrollAreaEl.scrollLeft - 14);
+    }
+
+    if (activeDragInfo.mode === 'move') {
+      let candidateStart = Math.max(0, activeDragInfo.origStart + deltaSec);
+      if (curState.ui.snapEnabled && !ev.altKey) {
+        const snapLeft = findSnapTime(
+          curState.timeline.clips,
+          candidateStart,
+          curState.ui.playhead,
+          { excludeClipId: activeDragInfo.clipId, thresholdSeconds: snapThresh }
+        );
+        if (snapLeft.snapped) {
+          candidateStart = snapLeft.time;
+        } else {
+          const snapRight = findSnapTime(
+            curState.timeline.clips,
+            candidateStart + activeDragInfo.origDuration,
+            curState.ui.playhead,
+            { excludeClipId: activeDragInfo.clipId, thresholdSeconds: snapThresh }
+          );
+          if (snapRight.snapped) {
+            candidateStart = Math.max(0, snapRight.time - activeDragInfo.origDuration);
+          }
+        }
+      }
+
+      const hoveredTrackId = resolveHoveredCompatibleTrackId(
+        ev.clientY,
+        activeDragInfo.clipType,
+        curState.timeline.tracks
+      );
+      if (hoveredTrackId) {
+        activeDragInfo.hoveredTrackId = hoveredTrackId;
+      }
+
+      store.mutateTimelineLive((draft) => {
+        draft.clips = moveClip(
+          draft.clips,
+          activeDragInfo.clipId,
+          candidateStart,
+          hoveredTrackId,
+          draft.tracks
+        );
+      });
+    } else if (activeDragInfo.mode === 'trim-left') {
+      let targetLeft = activeDragInfo.origStart + deltaSec;
+      if (curState.ui.snapEnabled && !ev.altKey) {
+        const s = findSnapTime(
+          curState.timeline.clips,
+          targetLeft,
+          curState.ui.playhead,
+          { excludeClipId: activeDragInfo.clipId, thresholdSeconds: snapThresh }
+        );
+        if (s.snapped) targetLeft = s.time;
+      }
+      store.mutateTimelineLive((draft) => {
+        draft.clips = trimClipEdge(
+          draft.clips,
+          activeDragInfo.clipId,
+          'left',
+          targetLeft,
+          activeDragInfo.maxSourceDur
+        );
+      });
+    } else if (activeDragInfo.mode === 'trim-right') {
+      let targetRight = activeDragInfo.origEnd + deltaSec;
+      if (curState.ui.snapEnabled && !ev.altKey) {
+        const s = findSnapTime(
+          curState.timeline.clips,
+          targetRight,
+          curState.ui.playhead,
+          { excludeClipId: activeDragInfo.clipId, thresholdSeconds: snapThresh }
+        );
+        if (s.snapped) targetRight = s.time;
+      }
+      store.mutateTimelineLive((draft) => {
+        draft.clips = trimClipEdge(
+          draft.clips,
+          activeDragInfo.clipId,
+          'right',
+          targetRight,
+          activeDragInfo.maxSourceDur
+        );
+      });
+    }
+  });
+
+  const finishGlobalClipDrag = () => {
+    if (!activeDragInfo) return;
+    const finishedMode = activeDragInfo.mode;
+    const updatedClip = store
+      .getState()
+      .timeline.clips.find((c) => c.id === activeDragInfo.clipId);
+    const destTrack = updatedClip
+      ? store.getState().timeline.tracks.find((t) => t.id === updatedClip.trackId)
+      : null;
+    activeDragInfo = null;
+
+    store.updateUI((prev) => ({
+      statusMessage:
+        finishedMode === 'move'
+          ? `已移動片段至 ${destTrack?.name || '軌道'} (${updatedClip ? updatedClip.startTime.toFixed(2) + 's' : ''})`
+          : `已自由調整片段長短 (${updatedClip ? updatedClip.duration.toFixed(2) + 's' : ''})`,
+      seekGeneration: (prev.seekGeneration || 0) + 1,
+    }));
+  };
+
+  window.addEventListener('pointerup', finishGlobalClipDrag);
+  window.addEventListener('pointercancel', finishGlobalClipDrag);
+
   function attachClipInteractions(clipEl, clip, trackLocked) {
     clipEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
       e.stopPropagation();
       if (trackLocked) {
-        store.updateUI({ statusMessage: '此軌道已鎖定，請先解鎖再編輯' });
+        store.updateUI({ statusMessage: '此軌道已鎖定，請先解鎖 (L) 再拖曳或修剪' });
         return;
       }
 
@@ -225,7 +373,7 @@ export function mountTimelineView(container, store, transportActions) {
             draft.clips = res.clips;
             newSelected = res.newClipIds[1];
           }
-        }, '已使用剃刀切開片段');
+        }, '已使用剃刀裁剪切開片段');
         store.updateUI({ selectedClipId: newSelected });
         return;
       }
@@ -240,105 +388,23 @@ export function mountTimelineView(container, store, transportActions) {
         : 'move';
 
       e.preventDefault();
-      clipEl.setPointerCapture(e.pointerId);
       store.recordDragStart();
 
       const media = state.mediaPool.find((m) => m.id === clip.mediaId);
       const maxSourceDur =
         clip.type === 'video' || clip.type === 'audio' ? media?.duration ?? Infinity : Infinity;
 
-      const startX = e.clientX;
-      const origStart = clip.startTime;
-      const origEnd = clip.startTime + clip.duration;
-      const origDuration = clip.duration;
-
-      const onMove = (ev) => {
-        const curState = store.getState();
-        const curPx = curState.ui.zoomPxPerSec || 48;
-        const deltaSec = (ev.clientX - startX) / curPx;
-        const snapThresh = 9 / curPx;
-
-        if (mode === 'move') {
-          let candidateStart = Math.max(0, origStart + deltaSec);
-          if (curState.ui.snapEnabled) {
-            const snapLeft = findSnapTime(
-              curState.timeline.clips,
-              candidateStart,
-              curState.ui.playhead,
-              { excludeClipId: clip.id, thresholdSeconds: snapThresh }
-            );
-            if (snapLeft.snapped) {
-              candidateStart = snapLeft.time;
-            } else {
-              const snapRight = findSnapTime(
-                curState.timeline.clips,
-                candidateStart + origDuration,
-                curState.ui.playhead,
-                { excludeClipId: clip.id, thresholdSeconds: snapThresh }
-              );
-              if (snapRight.snapped) {
-                candidateStart = Math.max(0, snapRight.time - origDuration);
-              }
-            }
-          }
-
-          const hitEls = document.elementsFromPoint(ev.clientX, ev.clientY);
-          const hoveredLane = hitEls.find((el) => el.classList?.contains('track-lane'));
-          const targetTrackId = hoveredLane?.dataset?.trackId || null;
-
-          store.mutateTimelineLive((draft) => {
-            draft.clips = moveClip(
-              draft.clips,
-              clip.id,
-              candidateStart,
-              targetTrackId,
-              draft.tracks
-            );
-          });
-        } else if (mode === 'trim-left') {
-          let targetLeft = origStart + deltaSec;
-          if (curState.ui.snapEnabled) {
-            const s = findSnapTime(
-              curState.timeline.clips,
-              targetLeft,
-              curState.ui.playhead,
-              { excludeClipId: clip.id, thresholdSeconds: snapThresh }
-            );
-            if (s.snapped) targetLeft = s.time;
-          }
-          store.mutateTimelineLive((draft) => {
-            draft.clips = trimClipEdge(draft.clips, clip.id, 'left', targetLeft, maxSourceDur);
-          });
-        } else if (mode === 'trim-right') {
-          let targetRight = origEnd + deltaSec;
-          if (curState.ui.snapEnabled) {
-            const s = findSnapTime(
-              curState.timeline.clips,
-              targetRight,
-              curState.ui.playhead,
-              { excludeClipId: clip.id, thresholdSeconds: snapThresh }
-            );
-            if (s.snapped) targetRight = s.time;
-          }
-          store.mutateTimelineLive((draft) => {
-            draft.clips = trimClipEdge(draft.clips, clip.id, 'right', targetRight, maxSourceDur);
-          });
-        }
+      activeDragInfo = {
+        clipId: clip.id,
+        clipType: clip.type,
+        mode,
+        startX: e.clientX,
+        origStart: clip.startTime,
+        origEnd: clip.startTime + clip.duration,
+        origDuration: clip.duration,
+        maxSourceDur,
+        hoveredTrackId: clip.trackId,
       };
-
-      const onUp = () => {
-        clipEl.removeEventListener('pointermove', onMove);
-        clipEl.removeEventListener('pointerup', onUp);
-        clipEl.removeEventListener('pointercancel', onUp);
-        store.updateUI((prev) => ({
-          statusMessage: mode === 'move' ? '已移動片段位置（相鄰轉場已自動呼應）' : '已修剪片段長度',
-          seekGeneration: (prev.seekGeneration || 0) + 1,
-        }));
-      };
-
-      clipEl.addEventListener('pointermove', onMove);
-      clipEl.addEventListener('pointerup', onUp);
-      clipEl.addEventListener('pointercancel', onUp);
     });
   }
 
@@ -385,7 +451,7 @@ export function mountTimelineView(container, store, transportActions) {
     btnDelete.disabled = !ui.selectedClipId;
     btnRipple.disabled = !ui.selectedClipId;
 
-    const minSpanSec = Math.max(30, duration + 12);
+    const minSpanSec = Math.max(30, duration + 15);
     const viewportW = scrollAreaEl.clientWidth || 900;
     const totalWidthPx = Math.max(viewportW, Math.ceil(minSpanSec * pxPerSec));
     innerEl.style.width = `${totalWidthPx}px`;
@@ -450,7 +516,22 @@ export function mountTimelineView(container, store, transportActions) {
 
     for (const track of timeline.tracks) {
       const lane = document.createElement('div');
-      lane.className = `track-lane ${track.muted ? 'muted-lane' : ''}`;
+      const isCompatibleWhileDragging =
+        activeDragInfo &&
+        activeDragInfo.mode === 'move' &&
+        !track.locked &&
+        isClipCompatibleWithTrack(activeDragInfo.clipType, track.type);
+      const isHoveredTarget =
+        isCompatibleWhileDragging && activeDragInfo.hoveredTrackId === track.id;
+
+      lane.className = [
+        'track-lane',
+        track.muted ? 'muted-lane' : '',
+        isCompatibleWhileDragging ? 'compatible-lane' : '',
+        isHoveredTarget ? 'drag-hover' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
       lane.dataset.trackId = track.id;
 
       lane.addEventListener('dragover', (e) => {
@@ -521,7 +602,7 @@ export function mountTimelineView(container, store, transportActions) {
         clipEl.dataset.clipId = clip.id;
 
         const leftPx = clip.startTime * pxPerSec;
-        const widthPx = Math.max(14, clip.duration * pxPerSec);
+        const widthPx = Math.max(18, clip.duration * pxPerSec);
         clipEl.style.left = `${leftPx}px`;
         clipEl.style.width = `${widthPx}px`;
 
@@ -543,7 +624,7 @@ export function mountTimelineView(container, store, transportActions) {
             clip.subtitleStyle?.text || ''
           ).replace(/</g, '&lt;')}</div>`;
         } else {
-          waveHtml = `<div class="clip-wave-row" style="align-items:center;font-size:9.5px;color:rgba(255,255,255,0.62);">畫面片段</div>`;
+          waveHtml = `<div class="clip-wave-row" style="align-items:center;font-size:9.5px;color:rgba(255,255,255,0.62);">畫面片段 (${clip.duration.toFixed(1)}s)</div>`;
         }
 
         const tInType = clip.transitionIn?.type || 'none';
@@ -563,10 +644,10 @@ export function mountTimelineView(container, store, transportActions) {
         clipEl.innerHTML = `
           ${tInW > 2 ? `<div class="clip-transition-tag in" style="width:${tInW}px">${tInLabel}</div>` : ''}
           ${tOutW > 2 ? `<div class="clip-transition-tag out" style="width:${tOutW}px">${tOutLabel}</div>` : ''}
-          <div class="trim-handle left" title="拖曳修剪片頭入點"></div>
+          <div class="trim-handle left" title="拖曳左緣自由裁剪起點與長短"></div>
           <div class="clip-header">${clip.muted ? '🔇 ' : ''}${clip.name.replace(/</g, '&lt;')}</div>
           ${waveHtml}
-          <div class="trim-handle right" title="拖曳修剪片尾出點"></div>
+          <div class="trim-handle right" title="拖曳右緣自由拉長或縮短片段"></div>
         `;
 
         attachClipInteractions(clipEl, clip, track.locked);

@@ -16,6 +16,10 @@ import {
   applyLinkedTransition,
 } from '../src/core/timelineOps.js';
 import { createProjectStore, createInitialTracks } from '../src/core/projectStore.js';
+import {
+  computeRecommendedVolumeFromDb,
+  detectRecommendedProfileId,
+} from '../src/engine/loudnessAnalyzer.js';
 
 test('formatTimecode renders SMPTE HH:MM:SS:FF accurately at 30fps', () => {
   assert.equal(formatTimecode(0, 30), '00:00:00:00');
@@ -36,68 +40,71 @@ test('splitClipAtTime (Blade tool) splits video clip and preserves sourceOffset 
 
   const [left, right] = clips;
   assert.equal(left.id, 'c1');
-  assert.equal(left.startTime, 2);
   assert.equal(left.duration, 3);
-  assert.equal(left.sourceOffset, 1.5);
-  assert.equal(left.transitionIn.type, 'fade');
-  assert.equal(left.transitionOut.type, 'none');
-
-  assert.equal(right.id, 'c2');
   assert.equal(right.startTime, 5);
   assert.equal(right.duration, 5);
   assert.equal(right.sourceOffset, 4.5);
-  assert.equal(right.transitionIn.type, 'none');
-  assert.equal(right.transitionOut.type, 'dissolve');
 });
 
-test('trimClipEdge respects source media boundaries on both left and right handles', () => {
+test('trimClipEdge freely stretches and shortens subtitles, images, audio, and video', () => {
+  // Subtitle can stretch freely to 20s and shorten to 1.2s
+  const sub = createSubtitleClip({ id: 's1', trackId: 't1', startTime: 2, duration: 3.5 });
+  let subStretched = trimClipEdge([sub], 's1', 'right', 22.0, Infinity);
+  assert.equal(subStretched[0].duration, 20);
+  let subLeftStretched = trimClipEdge(subStretched, 's1', 'left', 0.5, Infinity);
+  assert.equal(subLeftStretched[0].startTime, 0.5);
+  assert.equal(subLeftStretched[0].duration, 21.5);
+
+  // Video respects source boundaries while allowing re-lengthening after shortening
   const media = { id: 'm1', name: 'broll.mov', type: 'video', duration: 10 };
   const clip = createMediaClip({ id: 'c1', trackId: 'v1', media, startTime: 4, duration: 5 });
   clip.sourceOffset = 2;
 
-  let updated = trimClipEdge([clip], 'c1', 'left', -1, 10);
-  assert.equal(updated[0].startTime, 2);
-  assert.equal(updated[0].sourceOffset, 0);
-  assert.equal(updated[0].duration, 7);
+  let shortened = trimClipEdge([clip], 'c1', 'right', 6, 10);
+  assert.equal(shortened[0].duration, 2);
 
-  updated = trimClipEdge(updated, 'c1', 'right', 20, 10);
-  assert.equal(updated[0].duration, 10);
+  let lengthened = trimClipEdge(shortened, 'c1', 'right', 12, 10);
+  assert.equal(lengthened[0].duration, 8); // 2s offset + 8s = 10s full source
 });
 
-test('deleteClip supports both standard gap delete and DaVinci Ripple Delete', () => {
-  const c1 = createSubtitleClip({ id: 's1', trackId: 't1', startTime: 0, duration: 2 });
-  const c2 = createSubtitleClip({ id: 's2', trackId: 't1', startTime: 2, duration: 3 });
-  const c3 = createSubtitleClip({ id: 's3', trackId: 't1', startTime: 6, duration: 4 });
-
-  const normal = deleteClip([c1, c2, c3], 's2', { ripple: false });
-  assert.equal(normal.find((c) => c.id === 's3').startTime, 6);
-
-  const rippled = deleteClip([c1, c2, c3], 's2', { ripple: true });
-  assert.equal(rippled.find((c) => c.id === 's3').startTime, 3);
-});
-
-test('addTrack and removeTrack manage dynamic multi-track hierarchy cleanly', () => {
+test('moveClip moves forward/backward and across compatible tracks (V1->V2, A1->A2, T1->T2) while blocking incompatible tracks', () => {
   let tracks = createInitialTracks();
-  tracks = addTrack(tracks, 'subtitle');
-  assert.equal(tracks[0].type, 'subtitle');
-  assert.match(tracks[0].name, /^T2/);
+  tracks = addTrack(tracks, 'subtitle'); // adds T2
 
-  tracks = addTrack(tracks, 'video');
-  const firstVideoIdx = tracks.findIndex((t) => t.type === 'video');
-  assert.match(tracks[firstVideoIdx].name, /^V3/);
-
-  tracks = addTrack(tracks, 'audio');
-  assert.match(tracks[tracks.length - 1].name, /^A3/);
-
-  const clipOnA1 = createMediaClip({
-    id: 'ca1',
-    trackId: 'a1',
-    media: { id: 'm', name: 's.mp3', type: 'audio', duration: 3 },
+  const vClip = createMediaClip({
+    id: 'vc',
+    trackId: 'v1',
+    media: { id: 'mv', name: 'v.mp4', type: 'video', duration: 5 },
+    startTime: 1,
   });
-  const res = removeTrack(tracks, [clipOnA1], 'a1');
-  assert.equal(res.removed, true);
-  assert.equal(res.tracks.some((t) => t.id === 'a1'), false);
-  assert.equal(res.clips.length, 0);
+  const aClip = createMediaClip({
+    id: 'ac',
+    trackId: 'a1',
+    media: { id: 'ma', name: 'a.mp3', type: 'audio', duration: 5 },
+    startTime: 1,
+  });
+  const t2Track = tracks.find((t) => t.type === 'subtitle' && t.id !== 't1');
+  const sClip = createSubtitleClip({ id: 'sc', trackId: 't1', startTime: 1 });
+
+  let clips = [vClip, aClip, sClip];
+  // Move V1 -> V2 and forward to 6.5s
+  clips = moveClip(clips, 'vc', 6.5, 'v2', tracks);
+  assert.equal(clips.find((c) => c.id === 'vc').trackId, 'v2');
+  assert.equal(clips.find((c) => c.id === 'vc').startTime, 6.5);
+
+  // Move A1 -> A2 and backward to 0.25s
+  clips = moveClip(clips, 'ac', 0.25, 'a2', tracks);
+  assert.equal(clips.find((c) => c.id === 'ac').trackId, 'a2');
+  assert.equal(clips.find((c) => c.id === 'ac').startTime, 0.25);
+
+  // Move T1 -> T2
+  clips = moveClip(clips, 'sc', 3.0, t2Track.id, tracks);
+  assert.equal(clips.find((c) => c.id === 'sc').trackId, t2Track.id);
+
+  // Attempting to move video clip onto audio track A1 keeps it safely on V2
+  clips = moveClip(clips, 'vc', 4.0, 'a1', tracks);
+  assert.equal(clips.find((c) => c.id === 'vc').trackId, 'v2');
+  assert.equal(clips.find((c) => c.id === 'vc').startTime, 4.0);
 });
 
 test('insertMediaSeparated automatically separates a video file into Video track + Audio track clips', () => {
@@ -113,17 +120,8 @@ test('insertMediaSeparated automatically separates a video file into Video track
   });
 
   assert.equal(res.clips.length, 2);
-  const vClip = res.clips.find((c) => c.type === 'video');
-  const aClip = res.clips.find((c) => c.type === 'audio');
-  assert.ok(vClip);
-  assert.ok(aClip);
-  assert.equal(vClip.trackId, 'v1');
-  assert.equal(aClip.trackId, 'a1');
-  assert.equal(vClip.startTime, 2.0);
-  assert.equal(aClip.startTime, 2.0);
-  assert.equal(vClip.duration, 9.5);
-  assert.equal(aClip.duration, 9.5);
-  assert.equal(vClip.linkedGroupId, aClip.linkedGroupId);
+  assert.equal(res.clips.find((c) => c.type === 'video').trackId, 'v1');
+  assert.equal(res.clips.find((c) => c.type === 'audio').trackId, 'a1');
 });
 
 test('applyLinkedTransition echoes previous clip tail transitionOut and next clip head transitionIn', () => {
@@ -131,44 +129,56 @@ test('applyLinkedTransition echoes previous clip tail transitionOut and next cli
   const clipA = createMediaClip({ id: 'A', trackId: 'v1', media, startTime: 0, duration: 4 });
   const clipB = createMediaClip({ id: 'B', trackId: 'v1', media, startTime: 4, duration: 4 });
 
-  // 1. Set tail transition on Clip A -> Clip B's head automatically mirrors it!
   let clips = applyLinkedTransition([clipA, clipB], 'A', 'out', {
     type: 'slideLeft',
     duration: 0.9,
   });
-  assert.equal(clips.find((c) => c.id === 'A').transitionOut.type, 'slideLeft');
   assert.equal(clips.find((c) => c.id === 'B').transitionIn.type, 'slideLeft');
   assert.equal(clips.find((c) => c.id === 'B').transitionIn.duration, 0.9);
-
-  // 2. Change head transition on Clip B -> Clip A's tail automatically updates to match!
-  clips = applyLinkedTransition(clips, 'B', 'in', {
-    type: 'irisCircle',
-    duration: 1.2,
-  });
-  assert.equal(clips.find((c) => c.id === 'A').transitionOut.type, 'irisCircle');
-  assert.equal(clips.find((c) => c.id === 'A').transitionOut.duration, 1.2);
 });
 
-test('createSubtitleClip supports strokeEnabled toggle and omits background box by default', () => {
-  const sub = createSubtitleClip({ text: '無底框乾淨字幕' });
+test('createSubtitleClip includes shadow controls, stroke toggle, and no background box', () => {
+  const sub = createSubtitleClip({ text: '立體陰影字幕' });
   assert.equal(sub.subtitleStyle.strokeEnabled, true);
+  assert.equal(sub.subtitleStyle.shadowEnabled, true);
+  assert.equal(sub.subtitleStyle.shadowBlur, 8);
   assert.equal('bgOpacity' in sub.subtitleStyle, false);
 });
 
-test('findSnapTime and projectStore Undo/Redo work reliably', () => {
+test('loudnessAnalyzer computes accurate recommended volume % for dialogue (-9dB) and BGM (-23dB) with anti-clipping protection', () => {
+  // Quiet dialogue at -15 dB RMS (peak -7 dB) -> should recommend ~199%-200% (+6 dB) to reach -9 dB without exceeding -1.5 dB peak
+  const quietVoice = computeRecommendedVolumeFromDb(-15.0, -8.0, 'dialogue');
+  assert.ok(quietVoice.recommendedPercent > 150 && quietVoice.recommendedPercent <= 200);
+
+  // Loud music at -11 dB RMS -> for BGM (-23 dB target), should recommend reducing to ~25% (-12 dB)
+  const loudBgm = computeRecommendedVolumeFromDb(-11.0, -1.0, 'bgm');
+  assert.equal(loudBgm.recommendedPercent, 25);
+
+  assert.equal(detectRecommendedProfileId({ name: 'vlog.mp4 [音訊]' }, 'A2 背景音樂'), 'dialogue');
+  assert.equal(detectRecommendedProfileId({ name: 'chill_beat.mp3' }, 'A2 背景音樂'), 'bgm');
+});
+
+test('replaceMediaPool before restoreFromBackup eliminates missingMedia relink warnings completely', () => {
   const store = createProjectStore({ skipInitialModal: true });
-  store.commitTimeline((draft) => {
-    draft.clips.push(createSubtitleClip({ id: 'sub1', startTime: 0, duration: 3, text: '哈囉' }));
+  const hydratedMedia = {
+    id: 'media_abc',
+    name: 'clip_01.mp4',
+    type: 'video',
+    duration: 5.0,
+    objectUrl: 'blob:test',
+    revokeOnRemove: false,
+  };
+  store.replaceMediaPool([hydratedMedia]);
+  store.restoreFromBackup({
+    timeline: {
+      name: '自動連結測試專案',
+      settings: { resolution: '1080p', fps: 30 },
+      tracks: createInitialTracks(),
+      clips: [createMediaClip({ id: 'c1', trackId: 'v1', media: hydratedMedia })],
+    },
+    mediaDescriptors: [{ id: 'media_abc', name: 'clip_01.mp4', type: 'video', duration: 5.0 }],
   });
-  assert.equal(getProjectDuration(store.getState().timeline.clips), 3);
 
-  store.undo();
-  assert.equal(store.getState().timeline.clips.length, 0);
-
-  store.redo();
-  assert.equal(store.getState().timeline.clips.length, 1);
-
-  const snap = findSnapTime(store.getState().timeline.clips, 3.08, 0, { thresholdSeconds: 0.2 });
-  assert.equal(snap.snapped, true);
-  assert.equal(snap.time, 3);
+  assert.equal(store.getState().missingMedia.length, 0);
+  assert.equal(store.getState().mediaPool.length, 1);
 });

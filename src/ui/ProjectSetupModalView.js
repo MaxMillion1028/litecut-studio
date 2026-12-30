@@ -1,27 +1,36 @@
 import { Icons } from './icons.js';
-import { readLatestSnapshotFromIDB } from '../core/backupManager.js';
+import {
+  readLatestSnapshotFromIDB,
+  rehydrateBackupMediaItems,
+} from '../core/backupManager.js';
+import { loadLocalMediaFile } from '../engine/mediaLoader.js';
 
 export function mountProjectSetupModalView(rootContainer, store, backupManager) {
   const host = document.createElement('div');
   rootContainer.appendChild(host);
 
-  async function loadBackupPayloadIntoStore(payload, fileHandleOrNull, fallbackFilename) {
+  async function restoreProjectWithVaultMedia(payload, fileHandleOrNull, fallbackFilename) {
     if (!payload || !payload.timeline || !Array.isArray(payload.timeline.tracks)) {
       throw new Error('備份檔案格式不正確，請選擇有效的 .litecut.json 專案檔。');
     }
 
+    // 1. Automatically rehydrate & relink all local video/audio/image files from IndexedDB Media Vault + embedded backup!
+    const restoredMediaList = await rehydrateBackupMediaItems(payload, loadLocalMediaFile);
+    store.replaceMediaPool(restoredMediaList);
+
+    // 2. Restore timeline (since restoredMediaList already populated mediaPool with matching IDs, missingMedia will be 0!)
     store.restoreFromBackup(payload);
     backupManager.attachExistingFileHandle(fileHandleOrNull, fallbackFilename);
 
-    const missingCount = (payload.mediaDescriptors || []).length;
+    const remainingMissing = store.getState().missingMedia.length;
     store.updateUI({
       projectInitialized: true,
       selectedClipId: null,
       playhead: 0,
       statusMessage:
-        missingCount > 0
-          ? `已還原專案「${payload.timeline.name}」— 請在左側媒體池重新匯入原始影音檔即可自動連結時間軸`
-          : `已載入專案「${payload.timeline.name}」並啟動每 15 分鐘自動備份`,
+        remainingMissing === 0
+          ? `已完整還原專案「${payload.timeline.name}」並自動連結全部 ${restoredMediaList.length} 個影音素材！`
+          : `已還原專案「${payload.timeline.name}」（已自動連結 ${restoredMediaList.length} 個素材，剩餘 ${remainingMissing} 個跨電腦大型檔案待拖入）`,
     });
   }
 
@@ -33,7 +42,6 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
     }
 
     const idbRecovery = await readLatestSnapshotFromIDB();
-    // Re-check after async IDB read in case projectInitialized changed
     if (store.getState().ui.projectInitialized) {
       host.innerHTML = '';
       return;
@@ -55,7 +63,7 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
 
           <div class="modal-body">
             <div style="font-size:12px;color:var(--text-secondary);margin-bottom:14px;line-height:1.55;">
-              為確保長時間剪接不因瀏覽器關閉或斷電遺失心血，開始前請先建立專案並設定<strong>本機自動備份檔案位置</strong>。系統將<strong>每 15 分鐘自動將最新剪接進度備份至您的電腦</strong>（亦可隨時按 <kbd>⌘ + S</kbd> 立即備份）。
+              開始前請先建立專案並設定<strong>本機自動備份檔案位置</strong>。系統會將匯入的<strong>影音素材自動綁定於本機素材保險箱</strong>，並<strong>每 15 分鐘自動備份最新進度</strong>（下次還原時自動連結所有影片與音訊，無須重新拖入素材！）。
             </div>
 
             <div class="field-row">
@@ -74,8 +82,8 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
             <div class="spec-box" style="margin-top:12px;">
               ${
                 hasFS
-                  ? `<div>• <strong>本機指定位置靜默備份：</strong>點擊下方主按鈕後，請在彈出的 Mac 視窗選擇要存放備份檔的資料夾（如桌面或影片專案資料夾），之後每 15 分鐘會直接自動覆寫更新該檔案。</div>`
-                  : `<div>• <strong>自動下載與本機快取雙重備份：</strong>您目前的瀏覽器將自動把 <code>.litecut.json</code> 備份檔存入您的本機下載位置，並每 15 分鐘自動更新備份（若使用 Chrome 開啟可指定任意資料夾靜默覆寫）。</div>`
+                  ? `<div>• <strong>本機指定位置靜默備份＋自動連結素材：</strong>選擇存放備份檔的資料夾後，每 15 分鐘（或按 <kbd>⌘+S</kbd>）會自動覆寫更新備份並同步保存本機影音素材連結。</div>`
+                  : `<div>• <strong>自動備份與本機素材保險箱：</strong>自動將備份檔存入本機下載位置並將影音素材保存在瀏覽器本機保險箱，還原時自動恢復畫面與音訊連結。</div>`
               }
             </div>
 
@@ -88,9 +96,9 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
                 ? `
             <div style="margin-top:12px;padding:9px 12px;border-radius:6px;background:rgba(242,169,59,0.11);border:1px solid rgba(242,169,59,0.35);display:flex;align-items:center;justify-content:space-between;gap:10px;">
               <div style="font-size:11.5px;color:var(--text-primary);">
-                偵測到上次的本機自動快取：<strong>${(idbRecovery.timeline.name || '').replace(/</g, '&lt;')}</strong>
+                偵測到上次自動存檔：<strong>${(idbRecovery.timeline.name || '').replace(/</g, '&lt;')}</strong>（含自動素材連結）
               </div>
-              <button id="btn-recover-idb" class="btn btn-sm btn-active">還原上次進度</button>
+              <button id="btn-recover-idb" class="btn btn-sm btn-active">一鍵還原專案與素材</button>
             </div>
             `
                 : ''
@@ -139,6 +147,7 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
         return null;
       }
       const res = selRes.value || '1080p';
+      store.replaceMediaPool([]);
       store.initializeNewProject({ name, resolution: res });
       return name;
     };
@@ -153,17 +162,16 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
         await backupManager.bindNewBackupFileHandle(name);
         store.updateUI({
           projectInitialized: true,
-          statusMessage: `專案「${name}」已建立 — 已啟動每 15 分鐘本機自動備份`,
+          statusMessage: `專案「${name}」已建立 — 已啟動每 15 分鐘自動備份與素材自動連結`,
         });
       } catch (err) {
         if (err?.name === 'AbortError') {
           showErr('您尚未選擇備份檔案儲存位置；請選擇一個本機位置（或點擊「存入預設下載位置並開始」）以確保進度安全。');
         } else {
-          // Automatically fall back to browser download backup if File Picker is blocked by iframe/webview policy
           await backupManager.bindDownloadFallbackMode(name);
           store.updateUI({
             projectInitialized: true,
-            statusMessage: `專案「${name}」已建立 — 已啟動每 15 分鐘自動備份下載`,
+            statusMessage: `專案「${name}」已建立 — 已啟動每 15 分鐘自動備份與素材自動連結`,
           });
         }
       } finally {
@@ -198,13 +206,15 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
             multiple: false,
           });
           if (!handle) return;
+          btnOpenExisting.disabled = true;
           const file = await handle.getFile();
           const parsed = JSON.parse(await file.text());
-          await loadBackupPayloadIntoStore(parsed, handle, file.name);
+          await restoreProjectWithVaultMedia(parsed, handle, file.name);
           return;
         } catch (err) {
           if (err?.name === 'AbortError') return;
-          // Fall through to standard file input if blocked
+        } finally {
+          btnOpenExisting.disabled = false;
         }
       }
       fileInputBackup.click();
@@ -215,29 +225,31 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
       fileInputBackup.value = '';
       if (!file) return;
       try {
+        btnOpenExisting.disabled = true;
         const parsed = JSON.parse(await file.text());
-        await loadBackupPayloadIntoStore(parsed, null, file.name);
+        await restoreProjectWithVaultMedia(parsed, null, file.name);
       } catch (err) {
         showErr(err?.message || '讀取備份檔失敗，請確認檔案為 .litecut.json 格式。');
+      } finally {
+        btnOpenExisting.disabled = false;
       }
     });
 
     if (btnRecoverIdb && idbRecovery) {
       btnRecoverIdb.addEventListener('click', async () => {
         try {
+          btnRecoverIdb.disabled = true;
+          btnRecoverIdb.textContent = '正在自動連結素材...';
           const fallbackName = `${idbRecovery.timeline.name || '還原專案'}_自動備份.litecut.json`;
-          store.restoreFromBackup(idbRecovery);
+          await restoreProjectWithVaultMedia(idbRecovery, null, fallbackName);
           await backupManager.bindDownloadFallbackMode(
             idbRecovery.timeline.name || '還原專案',
             { skipInitialDownload: true }
           );
-          store.updateUI({
-            projectInitialized: true,
-            backupFileName: fallbackName,
-            statusMessage: `已還原上次進度「${idbRecovery.timeline.name}」並啟動每 15 分鐘自動備份`,
-          });
         } catch (err) {
           showErr(err?.message || '還原失敗');
+        } finally {
+          if (btnRecoverIdb) btnRecoverIdb.disabled = false;
         }
       });
     }

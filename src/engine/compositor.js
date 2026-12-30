@@ -23,6 +23,22 @@ function smoothstep(x) {
   return t * t * (3 - 2 * t);
 }
 
+function hexToRgba(hex, alpha = 1) {
+  const clean = (hex || '#000000').replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  const num = parseInt(full, 16) || 0;
+  const r = (num >> 16) & 255;
+  const g = (num >> 8) & 255;
+  const b = num & 255;
+  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha))})`;
+}
+
 function ensureOffscreenMediaHost() {
   if (typeof document === 'undefined') return null;
   let host = document.getElementById('litecut-offscreen-decoders');
@@ -37,18 +53,19 @@ function ensureOffscreenMediaHost() {
 }
 
 /**
- * Studio 2D Canvas Video, Transition & Subtitle Compositor.
- * - Attaches pooled <video> decoders to offscreen DOM so macOS Safari/Chrome hardware VideoToolbox never throttles.
- * - Coalesces paused scrubbing seeks and eliminates playback micro-seek thrashing.
- * - Exposes active video slots so audioEngine can share the exact same demuxer for separated video audio!
+ * Studio 2D Canvas Video, Transition, Crop & Subtitle Compositor.
+ * - Preserves identical roleKey (clip.id) before, during, and after transitions so decoders NEVER
+ *   force a reassigned seek-freeze at transition boundaries!
+ * - Pre-warms upcoming video clips 1.8s ahead of cuts/transitions so incoming frames are already
+ *   hardware-decoded in GPU memory before the transition starts.
  */
 export function createCompositor() {
-  const POOL_SIZE = 4;
+  const POOL_SIZE = 5;
   const domHost = ensureOffscreenMediaHost();
 
   const videoSlots = Array.from({ length: POOL_SIZE }, () => {
     const el = document.createElement('video');
-    el.muted = true; // Controlled dynamically by audioEngine when sharing decoder audio
+    el.muted = true;
     el.playsInline = true;
     el.preload = 'auto';
     el.crossOrigin = 'anonymous';
@@ -59,6 +76,7 @@ export function createCompositor() {
       mediaId: null,
       assignedKey: null,
       targetSourceTime: 0,
+      isPrewarmed: false,
       lastAccess: 0,
       lastSeekGen: -1,
       lastSeekWallMs: 0,
@@ -67,7 +85,6 @@ export function createCompositor() {
       audioGainNode: null,
     };
 
-    // Coalesced scrub completion so fast trackpad scrubbing never queues 60 seeks
     el.addEventListener('seeked', () => {
       if (slot.pendingScrubTime !== null && !el.seeking) {
         const nextT = slot.pendingScrubTime;
@@ -98,54 +115,83 @@ export function createCompositor() {
     return img;
   }
 
-  function acquireVideoSlot(slotKey, media) {
+  function acquireVideoSlot(slotKey, media, protectedSlots = null) {
     accessCounter += 1;
+    // 1. Exact clip match (preserves pre-warmed or already-playing decoder with zero seek!)
     let slot = videoSlots.find((s) => s.assignedKey === slotKey && s.mediaId === media.id);
     if (slot) {
       slot.lastAccess = accessCounter;
       return { slot, reassigned: false };
     }
 
-    slot = videoSlots
+    const candidates = protectedSlots
+      ? videoSlots.filter((s) => !protectedSlots.has(s))
+      : videoSlots;
+    const pool = candidates.length > 0 ? candidates : videoSlots;
+
+    slot = pool
       .filter((s) => s.mediaId === media.id)
       .sort((a, b) => a.lastAccess - b.lastAccess)[0];
 
     if (!slot) {
-      slot = [...videoSlots].sort((a, b) => a.lastAccess - b.lastAccess)[0];
+      slot = [...pool].sort((a, b) => a.lastAccess - b.lastAccess)[0];
     }
 
-    const mediaChanged = slot.mediaId !== media.id;
-    if (mediaChanged) {
+    if (slot.mediaId !== media.id) {
       slot.el.pause();
       slot.pendingScrubTime = null;
       slot.el.src = media.objectUrl;
       slot.mediaId = media.id;
     }
     slot.assignedKey = slotKey;
+    slot.isPrewarmed = false;
     slot.lastAccess = accessCounter;
     return { slot, reassigned: true };
   }
 
-  function syncVideoSlotPlayback(slot, targetTime, isPlaying, seekGeneration, reassigned) {
+  function syncVideoSlotPlayback(
+    slot,
+    rawTargetTime,
+    isPlaying,
+    seekGeneration,
+    reassigned,
+    holdFreeze = false
+  ) {
     const v = slot.el;
     const maxDur =
-      Number.isFinite(v.duration) && v.duration > 0.05 ? v.duration - 0.03 : Infinity;
-    const clamped = Math.max(0, Math.min(maxDur, targetTime));
+      Number.isFinite(v.duration) && v.duration > 0.05 ? v.duration - 0.035 : Infinity;
+    const clamped = Math.max(0, Math.min(maxDur, rawTargetTime));
     slot.targetSourceTime = clamped;
 
-    if (isPlaying) {
+    const atBoundaryHold =
+      holdFreeze || rawTargetTime < -0.005 || (Number.isFinite(maxDur) && rawTargetTime >= maxDur);
+
+    if (isPlaying && !atBoundaryHold) {
       slot.pendingScrubTime = null;
       const now = performance.now();
-      const explicitSeek = slot.lastSeekGen !== seekGeneration || reassigned;
+      const explicitSeek =
+        (slot.lastSeekGen !== seekGeneration || reassigned) && !slot.isPrewarmed;
 
-      if (explicitSeek) {
+      if (slot.isPrewarmed) {
+        // Already pre-seeked to start frame ahead of transition! Just clear flag and hit play()!
+        slot.isPrewarmed = false;
         slot.lastSeekGen = seekGeneration;
         slot.lastSeekWallMs = now;
-        if (Math.abs(v.currentTime - clamped) > 0.06) {
+        if (Math.abs(v.currentTime - clamped) > 0.16 && !v.seeking) {
           try {
             v.currentTime = clamped;
           } catch {
-            // ignore before metadata loaded
+            // ignore
+          }
+        }
+      } else if (explicitSeek) {
+        slot.lastSeekGen = seekGeneration;
+        slot.lastSeekWallMs = now;
+        if (Math.abs(v.currentTime - clamped) > 0.07) {
+          try {
+            v.currentTime = clamped;
+          } catch {
+            // ignore
           }
         }
       } else if (
@@ -154,7 +200,6 @@ export function createCompositor() {
         now - slot.lastSeekWallMs > 950 &&
         Math.abs(v.currentTime - clamped) > 0.85
       ) {
-        // Only resync if drift is massive (>0.85s), preventing choppy audio/video seek loops!
         slot.lastSeekWallMs = now;
         try {
           v.currentTime = clamped;
@@ -167,9 +212,10 @@ export function createCompositor() {
         v.play().catch(() => {});
       }
     } else {
+      // Paused OR holding boundary freeze-frame during transition pre-roll / post-roll
       if (!v.paused) v.pause();
       slot.lastSeekGen = seekGeneration;
-      if (Math.abs(v.currentTime - clamped) > 0.025) {
+      if (Math.abs(v.currentTime - clamped) > 0.03) {
         if (v.seeking) {
           slot.pendingScrubTime = clamped;
         } else {
@@ -178,6 +224,53 @@ export function createCompositor() {
           } catch {
             // ignore
           }
+        }
+      }
+    }
+  }
+
+  /**
+   * Lookahead 1.8s during playback to pre-load and pre-decode upcoming video clips
+   * onto idle video slots BEFORE a cut or transition begins!
+   */
+  function prewarmUpcomingVideoClips(timeline, mediaMap, timeSec, activeSlotSet, seekGeneration) {
+    const lookaheadHorizon = timeSec + 1.8;
+    for (const track of timeline.tracks) {
+      if (track.type !== 'video' || track.muted) continue;
+      for (const clip of timeline.clips) {
+        if (clip.trackId !== track.id || clip.type !== 'video') continue;
+        const dIn =
+          clip.transitionIn?.type && clip.transitionIn.type !== 'none'
+            ? clip.transitionIn.duration || 0.6
+            : 0;
+        const effectiveEntry = clip.startTime - dIn;
+        if (effectiveEntry > timeSec && effectiveEntry <= lookaheadHorizon) {
+          const media = mediaMap.get(clip.mediaId);
+          if (!media) continue;
+
+          // Check if already warm in a slot
+          let existing = videoSlots.find(
+            (s) => s.assignedKey === clip.id && s.mediaId === media.id
+          );
+          if (!existing) {
+            const { slot } = acquireVideoSlot(clip.id, media, activeSlotSet);
+            if (activeSlotSet.has(slot)) continue;
+            existing = slot;
+          }
+          if (activeSlotSet.has(existing)) continue;
+
+          const startOffset = Math.max(0, (clip.sourceOffset || 0) - dIn);
+          if (!existing.el.paused) existing.el.pause();
+          if (!existing.isPrewarmed || Math.abs(existing.el.currentTime - startOffset) > 0.1) {
+            try {
+              existing.el.currentTime = startOffset;
+              existing.isPrewarmed = true;
+              existing.lastSeekGen = seekGeneration;
+            } catch {
+              // metadata still loading; will warm on next tick
+            }
+          }
+          activeSlotSet.add(existing); // Protect pre-warmed slot from eviction
         }
       }
     }
@@ -192,7 +285,11 @@ export function createCompositor() {
           : targetTimeSec
       );
 
-      if (videoEl.readyState >= 2 && !videoEl.seeking && Math.abs(videoEl.currentTime - clamped) < 0.014) {
+      if (
+        videoEl.readyState >= 2 &&
+        !videoEl.seeking &&
+        Math.abs(videoEl.currentTime - clamped) < 0.014
+      ) {
         resolve();
         return;
       }
@@ -234,60 +331,64 @@ export function createCompositor() {
   function drawMediaItemToCtx(ctx, item, canvasW, canvasH) {
     if (!item || !item.media) return;
     const fitMode = item.clip.fitMode || 'contain';
+    const crop = item.clip.crop || { top: 0, bottom: 0, left: 0, right: 0 };
 
     if (item.media.type === 'image') {
       const img = getOrCreateImage(item.media);
       if (!img.complete || !img.naturalWidth) return;
-      drawFitted(ctx, img, img.naturalWidth, img.naturalHeight, canvasW, canvasH, fitMode);
+      drawFittedWithCrop(ctx, img, img.naturalWidth, img.naturalHeight, canvasW, canvasH, fitMode, crop);
     } else if (item.slot && item.slot.el.readyState >= 2) {
       const v = item.slot.el;
-      drawFitted(
+      drawFittedWithCrop(
         ctx,
         v,
         v.videoWidth || item.media.width || 1920,
         v.videoHeight || item.media.height || 1080,
         canvasW,
         canvasH,
-        fitMode
+        fitMode,
+        crop
       );
     }
   }
 
-  function drawFitted(ctx, el, sw, sh, cw, ch, fitMode) {
+  function drawFittedWithCrop(ctx, el, sw, sh, cw, ch, fitMode, crop) {
     if (!sw || !sh) return;
+    const cL = Math.max(0, Math.min(0.45, (crop?.left || 0) / 100));
+    const cR = Math.max(0, Math.min(0.45, (crop?.right || 0) / 100));
+    const cT = Math.max(0, Math.min(0.45, (crop?.top || 0) / 100));
+    const cB = Math.max(0, Math.min(0.45, (crop?.bottom || 0) / 100));
+
+    const sx = sw * cL;
+    const sy = sh * cT;
+    const sWidth = Math.max(4, sw * (1 - cL - cR));
+    const sHeight = Math.max(4, sh * (1 - cT - cB));
+
     const scale =
-      fitMode === 'cover' ? Math.max(cw / sw, ch / sh) : Math.min(cw / sw, ch / sh);
-    const dw = sw * scale;
-    const dh = sh * scale;
-    ctx.drawImage(el, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+      fitMode === 'cover' ? Math.max(cw / sWidth, ch / sHeight) : Math.min(cw / sWidth, ch / sHeight);
+    const dw = sWidth * scale;
+    const dh = sHeight * scale;
+    ctx.drawImage(el, sx, sy, sWidth, sHeight, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
   }
 
-  /**
-   * Renders all 10 studio transition effects cleanly between Outgoing (A) and Incoming (B).
-   * p is eased progress in [0..1] across the transition window (0.5 = exact cut midpoint).
-   */
   function renderTransitionEffect(ctx, type, rawP, drawA, drawB, W, H, isOverlayTrack = false) {
     const p = smoothstep(rawP);
 
     if (type === 'fade' || type === 'dipWhite') {
       const dipColor = type === 'dipWhite' ? '255, 255, 255' : '0, 0, 0';
       if (rawP < 0.5) {
-        const k = smoothstep(rawP * 2); // 0 -> 1
+        const k = smoothstep(rawP * 2);
         ctx.save();
-        if (isOverlayTrack && !drawA.isReal) {
-          // Transparent start on overlay track
-        } else {
+        if (!(isOverlayTrack && !drawA.isReal)) {
           drawA(1);
           ctx.fillStyle = `rgba(${dipColor}, ${k})`;
           ctx.fillRect(0, 0, W, H);
         }
         ctx.restore();
       } else {
-        const k = smoothstep((rawP - 0.5) * 2); // 0 -> 1
+        const k = smoothstep((rawP - 0.5) * 2);
         ctx.save();
-        if (isOverlayTrack && !drawB.isReal) {
-          // Transparent end on overlay track
-        } else {
+        if (!(isOverlayTrack && !drawB.isReal)) {
           drawB(1);
           ctx.fillStyle = `rgba(${dipColor}, ${1 - k})`;
           ctx.fillRect(0, 0, W, H);
@@ -306,13 +407,13 @@ export function createCompositor() {
     if (type === 'slideLeft') {
       if (drawA.isReal) {
         ctx.save();
-        ctx.translate(-p * W, 0);
+        ctx.translate(Math.round(-p * W), 0);
         drawA(1);
         ctx.restore();
       }
       if (drawB.isReal) {
         ctx.save();
-        ctx.translate((1 - p) * W, 0);
+        ctx.translate(Math.round((1 - p) * W), 0);
         drawB(1);
         ctx.restore();
       }
@@ -322,13 +423,13 @@ export function createCompositor() {
     if (type === 'slideUp') {
       if (drawA.isReal) {
         ctx.save();
-        ctx.translate(0, -p * H);
+        ctx.translate(0, Math.round(-p * H));
         drawA(1);
         ctx.restore();
       }
       if (drawB.isReal) {
         ctx.save();
-        ctx.translate(0, (1 - p) * H);
+        ctx.translate(0, Math.round((1 - p) * H));
         drawB(1);
         ctx.restore();
       }
@@ -345,13 +446,11 @@ export function createCompositor() {
         ctx.clip();
         drawB(1);
         ctx.restore();
-        // Crisp subtle wipe edge gleam
         ctx.save();
         ctx.fillStyle = 'rgba(255,255,255,0.35)';
         ctx.fillRect(edgeX - 1.5, 0, 3, H);
         ctx.restore();
       } else if (drawA.isReal) {
-        // Standalone wipe-out to background
         ctx.save();
         ctx.fillStyle = '#090a0d';
         ctx.fillRect(W * (1 - p), 0, W * p, H);
@@ -456,22 +555,10 @@ export function createCompositor() {
       return;
     }
 
-    // Default fallback
     if (drawB.isReal) drawB(1);
     else if (drawA.isReal) drawA(1);
   }
 
-  function clampSourceTime(media, rawSec) {
-    const maxD =
-      media.type === 'video' && Number.isFinite(media.duration) && media.duration > 0.05
-        ? media.duration - 0.03
-        : Infinity;
-    return Math.max(0, Math.min(maxD, rawSec));
-  }
-
-  /**
-   * Resolves each video track into render operations (either a single clip or a bridged dual-clip transition!).
-   */
   function resolveVisualTrackOperations(timeline, mediaMap, timeSec) {
     const videoTracksBottomUp = [...timeline.tracks]
       .filter((t) => t.type === 'video' && !t.muted)
@@ -487,7 +574,6 @@ export function createCompositor() {
 
       if (clips.length === 0) return;
 
-      // 1. Check all adjacent junction transition windows first
       for (let i = 0; i + 1 < clips.length; i++) {
         const left = clips[i];
         const right = clips[i + 1];
@@ -502,11 +588,17 @@ export function createCompositor() {
         const cutTime = right.startTime;
         const dOut = Math.min(
           left.duration * 0.85,
-          Math.max(0.1, (outType !== 'none' ? left.transitionOut?.duration : right.transitionIn?.duration) || 0.6)
+          Math.max(
+            0.1,
+            (outType !== 'none' ? left.transitionOut?.duration : right.transitionIn?.duration) || 0.6
+          )
         );
         const dIn = Math.min(
           right.duration * 0.85,
-          Math.max(0.1, (inType !== 'none' ? right.transitionIn?.duration : left.transitionOut?.duration) || 0.6)
+          Math.max(
+            0.1,
+            (inType !== 'none' ? right.transitionIn?.duration : left.transitionOut?.duration) || 0.6
+          )
         );
 
         const winStart = cutTime - dOut;
@@ -522,6 +614,10 @@ export function createCompositor() {
               ? 0.5 * ((timeSec - winStart) / dOut)
               : 0.5 + 0.5 * ((timeSec - cutTime) / dIn);
 
+          const rawTimeA = (left.sourceOffset || 0) + (timeSec - left.startTime);
+          const rawTimeB = (right.sourceOffset || 0) + (timeSec - right.startTime);
+
+          // IMPORTANT: Use exact clip.id as roleKey so decoders continue seamlessly without reassign seek!
           ops.push({
             kind: 'transition',
             transType,
@@ -529,24 +625,18 @@ export function createCompositor() {
             isOverlayTrack,
             itemA: mediaA
               ? {
-                  roleKey: `${left.id}_out`,
+                  roleKey: left.id,
                   clip: left,
                   media: mediaA,
-                  sourceTime: clampSourceTime(
-                    mediaA,
-                    (left.sourceOffset || 0) + (timeSec - left.startTime)
-                  ),
+                  rawSourceTime: rawTimeA,
                 }
               : null,
             itemB: mediaB
               ? {
-                  roleKey: `${right.id}_in`,
+                  roleKey: right.id,
                   clip: right,
                   media: mediaB,
-                  sourceTime: clampSourceTime(
-                    mediaB,
-                    (right.sourceOffset || 0) + (timeSec - right.startTime)
-                  ),
+                  rawSourceTime: rawTimeB,
                 }
               : null,
           });
@@ -554,7 +644,6 @@ export function createCompositor() {
         }
       }
 
-      // 2. Otherwise find the active clip at timeSec
       const activeIdx = clips.findIndex(
         (c) => timeSec >= c.startTime && timeSec < c.startTime + c.duration
       );
@@ -568,7 +657,7 @@ export function createCompositor() {
         roleKey: clip.id,
         clip,
         media,
-        sourceTime: clampSourceTime(media, (clip.sourceOffset || 0) + (timeSec - clip.startTime)),
+        rawSourceTime: (clip.sourceOffset || 0) + (timeSec - clip.startTime),
       };
 
       const hasAdjacentLeft =
@@ -655,10 +744,18 @@ export function createCompositor() {
         const elapsed = timeSec - clip.startTime;
         const remaining = clip.startTime + clip.duration - timeSec;
         let alpha = 1;
-        if (clip.transitionIn?.type !== 'none' && clip.transitionIn?.duration > 0 && elapsed < clip.transitionIn.duration) {
+        if (
+          clip.transitionIn?.type !== 'none' &&
+          clip.transitionIn?.duration > 0 &&
+          elapsed < clip.transitionIn.duration
+        ) {
           alpha *= Math.max(0, Math.min(1, elapsed / clip.transitionIn.duration));
         }
-        if (clip.transitionOut?.type !== 'none' && clip.transitionOut?.duration > 0 && remaining < clip.transitionOut.duration) {
+        if (
+          clip.transitionOut?.type !== 'none' &&
+          clip.transitionOut?.duration > 0 &&
+          remaining < clip.transitionOut.duration
+        ) {
           alpha *= Math.max(0, Math.min(1, remaining / clip.transitionOut.duration));
         }
         if (alpha <= 0.005) continue;
@@ -714,17 +811,53 @@ export function createCompositor() {
         const strokeOn = st.strokeEnabled !== false && (st.strokeWidth ?? 7) > 0;
         const strokeW = strokeOn ? (st.strokeWidth ?? 7) * scaleFactor : 0;
 
+        const shadowOn = Boolean(st.shadowEnabled);
+        const shadowRgba = shadowOn
+          ? hexToRgba(st.shadowColor || '#000000', st.shadowOpacity ?? 0.72)
+          : 'transparent';
+        const shadowBlurPx = shadowOn ? Math.max(0, (st.shadowBlur ?? 8) * scaleFactor) : 0;
+        const shadowOffXPx = shadowOn ? (st.shadowOffsetX ?? 3) * scaleFactor : 0;
+        const shadowOffYPx = shadowOn ? (st.shadowOffsetY ?? 4) * scaleFactor : 0;
+
         for (let idx = 0; idx < lines.length; idx++) {
           const ly = boxY + padY + lineHeight * (idx + 0.5);
+
           if (strokeOn && strokeW > 0.25) {
+            // Cast outer drop shadow behind the stroke pass so shadow never muddies inner fill!
+            ctx.shadowColor = shadowRgba;
+            ctx.shadowBlur = shadowBlurPx;
+            ctx.shadowOffsetX = shadowOffXPx;
+            ctx.shadowOffsetY = shadowOffYPx;
+
             ctx.lineJoin = 'round';
             ctx.miterLimit = 2;
             ctx.lineWidth = strokeW;
             ctx.strokeStyle = st.strokeColor || '#101216';
             ctx.strokeText(lines[idx], centerX, ly);
+
+            // Clear shadow before crisp fill pass
+            ctx.shadowColor = 'transparent';
+            ctx.shadowBlur = 0;
+            ctx.shadowOffsetX = 0;
+            ctx.shadowOffsetY = 0;
+
+            ctx.fillStyle = st.color || '#ffffff';
+            ctx.fillText(lines[idx], centerX, ly);
+          } else {
+            // Stroke is OFF: cast drop shadow directly behind fillText
+            ctx.shadowColor = shadowRgba;
+            ctx.shadowBlur = shadowBlurPx;
+            ctx.shadowOffsetX = shadowOffXPx;
+            ctx.shadowOffsetY = shadowOffYPx;
+
+            ctx.fillStyle = st.color || '#ffffff';
+            ctx.fillText(lines[idx], centerX, ly);
+
+            ctx.shadowColor = 'transparent';
+            ctx.shadowBlur = 0;
+            ctx.shadowOffsetX = 0;
+            ctx.shadowOffsetY = 0;
           }
-          ctx.fillStyle = st.color || '#ffffff';
-          ctx.fillText(lines[idx], centerX, ly);
         }
 
         if (selectedClipId && selectedClipId === clip.id) {
@@ -786,7 +919,7 @@ export function createCompositor() {
     drawSubtitleLayers(ctx, timeline, timeSec, canvasW, canvasH, selectedClipId);
   }
 
-  let activeSlotsCache = [];
+  let activePlayingSlotsCache = [];
 
   function renderPreviewFrame(
     canvas,
@@ -802,14 +935,15 @@ export function createCompositor() {
 
     const mediaMap = new Map(mediaPool.map((m) => [m.id, m]));
     const ops = resolveVisualTrackOperations(timeline, mediaMap, timeSec);
+    const inTransition = ops.some((op) => op.kind === 'transition');
 
     const activeSlotSet = new Set();
     const bindItem = (item) => {
       if (!item || item.media.type !== 'video') return;
-      const { slot, reassigned } = acquireVideoSlot(item.roleKey, item.media);
+      const { slot, reassigned } = acquireVideoSlot(item.roleKey, item.media, activeSlotSet);
       item.slot = slot;
       activeSlotSet.add(slot);
-      syncVideoSlotPlayback(slot, item.sourceTime, isPlaying, seekGeneration, reassigned);
+      syncVideoSlotPlayback(slot, item.rawSourceTime, isPlaying, seekGeneration, reassigned);
     };
 
     for (const op of ops) {
@@ -821,15 +955,23 @@ export function createCompositor() {
       }
     }
 
+    activePlayingSlotsCache = Array.from(activeSlotSet);
+
+    // Pre-warm upcoming video clips 1.8s ahead so transitions enter with 0ms decode lag!
+    if (isPlaying) {
+      prewarmUpcomingVideoClips(timeline, mediaMap, timeSec, activeSlotSet, seekGeneration);
+    }
+
     for (const slot of videoSlots) {
       if (!activeSlotSet.has(slot)) {
         if (!slot.el.paused) slot.el.pause();
         slot.el.muted = true;
+        slot.isPrewarmed = false;
       }
     }
 
-    activeSlotsCache = Array.from(activeSlotSet);
     paintOperations(ctx, ops, timeline, timeSec, canvas.width, canvas.height, selectedClipId);
+    return { inTransition };
   }
 
   async function renderExportFrameAtTime(canvas, timeline, mediaPool, timeSec) {
@@ -843,6 +985,7 @@ export function createCompositor() {
     for (const slot of videoSlots) {
       if (!slot.el.paused) slot.el.pause();
       slot.el.muted = true;
+      slot.isPrewarmed = false;
     }
 
     const itemsToSeek = [];
@@ -854,12 +997,19 @@ export function createCompositor() {
       }
     }
 
+    const protectedSlots = new Set();
+    for (const item of itemsToSeek) {
+      if (item.media.type === 'video') {
+        const { slot } = acquireVideoSlot(item.roleKey, item.media, protectedSlots);
+        item.slot = slot;
+        protectedSlots.add(slot);
+      }
+    }
+
     await Promise.all(
       itemsToSeek.map(async (item) => {
-        if (item.media.type === 'video') {
-          const { slot } = acquireVideoSlot(item.roleKey, item.media);
-          item.slot = slot;
-          await seekVideoExact(slot.el, item.sourceTime);
+        if (item.media.type === 'video' && item.slot) {
+          await seekVideoExact(item.slot.el, Math.max(0, item.rawSourceTime));
         } else if (item.media.type === 'image') {
           const img = getOrCreateImage(item.media);
           if (!img.complete) {
@@ -876,19 +1026,16 @@ export function createCompositor() {
   }
 
   function pauseAll() {
-    activeSlotsCache = [];
+    activePlayingSlotsCache = [];
     for (const slot of videoSlots) {
       if (!slot.el.paused) slot.el.pause();
       slot.el.muted = true;
+      slot.isPrewarmed = false;
     }
   }
 
-  /**
-   * Returns active playing <video> slots so audioEngine can share their audio output
-   * without opening a second demuxer on the same video file, AND lets main loop check buffering!
-   */
   function getActiveVideoSlots() {
-    return activeSlotsCache;
+    return activePlayingSlotsCache;
   }
 
   function getAllVideoSlots() {

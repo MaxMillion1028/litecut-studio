@@ -267,6 +267,21 @@ export function createProjectStore({ skipInitialModal = false } = {}) {
     notify('timeline');
   }
 
+  function replaceMediaPool(nextItems = []) {
+    const nextIds = new Set(nextItems.map((m) => m.id));
+    for (const old of mediaPool) {
+      if (!nextIds.has(old.id) && old.objectUrl && old.revokeOnRemove !== false) {
+        try {
+          URL.revokeObjectURL(old.objectUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    mediaPool = [...nextItems];
+    notify('media');
+  }
+
   function subscribe(listener) {
     listeners.add(listener);
     return () => listeners.delete(listener);
@@ -277,6 +292,7 @@ export function createProjectStore({ skipInitialModal = false } = {}) {
     subscribe,
     initializeNewProject,
     restoreFromBackup,
+    replaceMediaPool,
     commitTimeline,
     recordDragStart,
     mutateTimelineLive,

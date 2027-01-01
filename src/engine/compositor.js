@@ -68,7 +68,6 @@ export function createCompositor() {
     el.muted = true;
     el.playsInline = true;
     el.preload = 'auto';
-    el.crossOrigin = 'anonymous';
     if (domHost) domHost.appendChild(el);
 
     const slot = {
@@ -974,6 +973,50 @@ export function createCompositor() {
     return { inTransition };
   }
 
+  // Dedicated isolated export decoders so exporting NEVER touches or wedges live preview decoders!
+  const exportSlots = [];
+
+  function acquireExportSlot(roleKey, media, protectedSet) {
+    let slot = exportSlots.find((s) => s.assignedKey === roleKey && s.mediaId === media.id);
+    if (slot) return slot;
+
+    slot = exportSlots.find((s) => !protectedSet.has(s) && s.mediaId === media.id);
+    if (!slot && exportSlots.length < 4) {
+      const el = document.createElement('video');
+      el.muted = true;
+      el.playsInline = true;
+      el.preload = 'auto';
+      if (domHost) domHost.appendChild(el);
+      slot = { el, mediaId: null, assignedKey: null };
+      exportSlots.push(slot);
+    }
+    if (!slot) {
+      slot = exportSlots.find((s) => !protectedSet.has(s)) || exportSlots[0];
+    }
+
+    if (slot.mediaId !== media.id) {
+      slot.el.pause();
+      slot.el.src = media.objectUrl;
+      slot.mediaId = media.id;
+    }
+    slot.assignedKey = roleKey;
+    return slot;
+  }
+
+  function disposeExportDecoders() {
+    while (exportSlots.length > 0) {
+      const s = exportSlots.pop();
+      try {
+        s.el.pause();
+        s.el.removeAttribute('src');
+        s.el.load();
+        s.el.remove();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   async function renderExportFrameAtTime(canvas, timeline, mediaPool, timeSec) {
     const ctx = canvas.getContext('2d', { alpha: false });
     ctx.imageSmoothingEnabled = true;
@@ -981,12 +1024,6 @@ export function createCompositor() {
 
     const mediaMap = new Map(mediaPool.map((m) => [m.id, m]));
     const ops = resolveVisualTrackOperations(timeline, mediaMap, timeSec);
-
-    for (const slot of videoSlots) {
-      if (!slot.el.paused) slot.el.pause();
-      slot.el.muted = true;
-      slot.isPrewarmed = false;
-    }
 
     const itemsToSeek = [];
     for (const op of ops) {
@@ -1000,7 +1037,7 @@ export function createCompositor() {
     const protectedSlots = new Set();
     for (const item of itemsToSeek) {
       if (item.media.type === 'video') {
-        const { slot } = acquireVideoSlot(item.roleKey, item.media, protectedSlots);
+        const slot = acquireExportSlot(item.roleKey, item.media, protectedSlots);
         item.slot = slot;
         protectedSlots.add(slot);
       }
@@ -1055,6 +1092,7 @@ export function createCompositor() {
   return {
     renderPreviewFrame,
     renderExportFrameAtTime,
+    disposeExportDecoders,
     pauseAll,
     getActiveVideoSlots,
     getAllVideoSlots,

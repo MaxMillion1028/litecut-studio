@@ -307,15 +307,6 @@ function bootstrapApp() {
     store.updateUI({ exportModalOpen: true });
   });
 
-  // Protect against accidental tab close while editing
-  window.addEventListener('beforeunload', (e) => {
-    const st = store.getState();
-    if (st.ui.projectInitialized && st.timeline.clips.length > 0) {
-      e.preventDefault();
-      e.returnValue = '';
-    }
-  });
-
   store.subscribe((state) => {
     statusEl.textContent = state.ui.statusMessage;
     if (state.ui.backupBound) {

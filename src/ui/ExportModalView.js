@@ -7,21 +7,67 @@ export function mountExportModalView(rootContainer, store, compositor, audioEngi
   rootContainer.appendChild(host);
 
   let abortController = null;
+  let lastExportBlob = null;
   let lastDownloadUrl = null;
   let lastDownloadFilename = '';
   let isExporting = false;
 
-  function triggerBrowserDownload(url, filename) {
+  function triggerAnchorDownload(url, filename) {
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    a.remove();
+    setTimeout(() => a.remove(), 200);
+  }
+
+  async function saveBlobWithUserGesture(blob, url, filename) {
+    if (!blob && !url) return;
+    if (blob && typeof window.showSaveFilePicker === 'function') {
+      try {
+        const ext = filename.endsWith('.webm') ? '.webm' : '.mp4';
+        const mime = ext === '.webm' ? 'video/webm' : 'video/mp4';
+        const handle = await window.showSaveFilePicker({
+          suggestedName: filename,
+          types: [
+            {
+              description: `YouTube 影片檔案 (${ext})`,
+              accept: { [mime]: [ext] },
+            },
+          ],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        store.updateUI({ statusMessage: `已成功將影片儲存至「${handle.name}」` });
+        return;
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+        // Fall back to standard browser download if blocked
+      }
+    }
+    if (url) {
+      triggerAnchorDownload(url, filename);
+    }
+  }
+
+  function cleanupDownloadUrl() {
+    if (lastDownloadUrl) {
+      try {
+        URL.revokeObjectURL(lastDownloadUrl);
+      } catch {
+        // ignore
+      }
+      lastDownloadUrl = null;
+    }
+    lastExportBlob = null;
   }
 
   function closeModal() {
     if (isExporting) return;
+    cleanupDownloadUrl();
     store.updateUI({ exportModalOpen: false });
   }
 
@@ -60,7 +106,7 @@ export function mountExportModalView(rootContainer, store, compositor, audioEngi
               <input type="radio" name="yt-preset" value="1080p" ${selectedPreset === '1080p' ? 'checked' : ''} />
               <div>
                 <div style="font-weight:600;color:var(--text-primary);">${YOUTUBE_PRESETS['1080p'].label}</div>
-                <div style="font-size:11px;color:var(--text-muted);">1920 × 1080 • 30fps • 8 Mbps H.264 + AAC 48kHz 立體聲</div>
+                <div style="font-size:11px;color:var(--text-muted);">1920 × 1080 • 30fps • 8 Mbps H.264 + 多軌混音 48kHz 立體聲</div>
               </div>
             </div>
 
@@ -68,17 +114,17 @@ export function mountExportModalView(rootContainer, store, compositor, audioEngi
               <input type="radio" name="yt-preset" value="720p" ${selectedPreset === '720p' ? 'checked' : ''} />
               <div>
                 <div style="font-weight:600;color:var(--text-primary);">${YOUTUBE_PRESETS['720p'].label}</div>
-                <div style="font-size:11px;color:var(--text-muted);">1280 × 720 • 30fps • 4.5 Mbps • 適合長片快速輸出</div>
+                <div style="font-size:11px;color:var(--text-muted);">1280 × 720 • 30fps • 4.5 Mbps • 適合長片快速輸出與省記憶體</div>
               </div>
             </div>
 
             <div class="spec-box">
-              <div>• <strong>影片總長：</strong>${formatTimecode(state.duration, 30)}（共 ${state.timeline.clips.length} 個剪接片段）</div>
-              <div>• <strong>硬體加速：</strong>自動呼叫 M1 VideoToolbox 硬體編碼器與 FastStart 標頭最佳化，可直接拖入 YouTube Studio 上傳。</div>
+              <div>• <strong>影片總長：</strong>${formatTimecode(state.duration, 30)}（將合併所有未靜音之畫面軌、字幕軌與多條音訊軌）</div>
+              <div>• <strong>穩定輸出保護：</strong>採用獨立匯出解碼器與逐幀釋放機制，輸出後可直接關閉視窗繼續剪輯。</div>
             </div>
 
             <div id="export-progress-panel" style="display:none;margin-top:14px;">
-              <div style="display:flex;justify-content:space-between;font-size:12px;">
+              <div style="display:flex;justify-content:space-between;font-size:12px;gap:8px;">
                 <span id="export-status-text" style="color:var(--text-primary);font-weight:500;">準備輸出...</span>
                 <span id="export-pct-text" class="field-value">0%</span>
               </div>
@@ -89,7 +135,9 @@ export function mountExportModalView(rootContainer, store, compositor, audioEngi
           </div>
 
           <div class="modal-footer">
-            <button id="btn-redownload-export" class="btn" style="display:none;">再次儲存檔案</button>
+            <button id="btn-redownload-export" class="btn" style="display:none;background:hsl(152, 52%, 34%);border-color:rgba(255,255,255,0.25);color:#fff;font-weight:600;">
+              ⬇ 儲存影片檔案至電腦
+            </button>
             <button id="btn-cancel-export" class="btn btn-subtle">關閉</button>
             <button id="btn-start-export" class="btn btn-deliver">
               ${Icons.youtube} 開始輸出 MP4
@@ -133,9 +181,7 @@ export function mountExportModalView(rootContainer, store, compositor, audioEngi
     });
 
     btnRedownload.addEventListener('click', () => {
-      if (lastDownloadUrl) {
-        triggerBrowserDownload(lastDownloadUrl, lastDownloadFilename);
-      }
+      saveBlobWithUserGesture(lastExportBlob, lastDownloadUrl, lastDownloadFilename);
     });
 
     btnStart.addEventListener('click', async () => {
@@ -147,6 +193,7 @@ export function mountExportModalView(rootContainer, store, compositor, audioEngi
         return;
       }
 
+      cleanupDownloadUrl();
       isExporting = true;
       abortController = new AbortController();
       btnStart.disabled = true;
@@ -154,6 +201,9 @@ export function mountExportModalView(rootContainer, store, compositor, audioEngi
       btnCancel.textContent = '取消輸出';
       btnRedownload.style.display = 'none';
       progressPanel.style.display = 'block';
+      pctText.textContent = '1%';
+      progressBar.style.width = '1%';
+      statusText.textContent = '正在初始化硬體編碼引擎...';
 
       try {
         const result = await exportTimelineForYouTube({
@@ -170,26 +220,21 @@ export function mountExportModalView(rootContainer, store, compositor, audioEngi
           },
         });
 
-        if (lastDownloadUrl) {
-          try {
-            URL.revokeObjectURL(lastDownloadUrl);
-          } catch {
-            // ignore
-          }
-        }
-
         const baseName = (inpName.value || 'YouTube_Video').trim() || 'YouTube_Video';
         lastDownloadFilename = `${baseName}_${selectedPreset}.${result.extension}`;
+        lastExportBlob = result.blob;
         lastDownloadUrl = URL.createObjectURL(result.blob);
 
-        triggerBrowserDownload(lastDownloadUrl, lastDownloadFilename);
+        // Attempt automatic browser download immediately AND display prominent manual Save button
+        // (essential for Safari where async downloads >5s after click require a fresh click!)
+        triggerAnchorDownload(lastDownloadUrl, lastDownloadFilename);
 
         const sizeMb = (result.blob.size / (1024 * 1024)).toFixed(2);
-        statusText.textContent = `已完成並自動下載：${lastDownloadFilename} (${sizeMb} MB)`;
+        statusText.textContent = `已完成輸出：${lastDownloadFilename} (${sizeMb} MB) — 若瀏覽器攔截自動下載，請點下方綠色「儲存影片檔案至電腦」按鈕！`;
         pctText.textContent = '100%';
         progressBar.style.width = '100%';
         btnRedownload.style.display = 'inline-flex';
-        store.updateUI({ statusMessage: `成功輸出 YouTube 影片：${lastDownloadFilename}` });
+        store.updateUI({ statusMessage: `成功輸出 YouTube 影片：${lastDownloadFilename} (${sizeMb} MB)` });
       } catch (err) {
         if (err?.name === 'AbortError') {
           statusText.textContent = '已取消輸出。';

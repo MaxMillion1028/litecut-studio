@@ -669,7 +669,7 @@ kbd {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 172px 1fr;
+  grid-template-columns: 188px 1fr;
   overflow: hidden;
 }
 
@@ -699,7 +699,7 @@ kbd {
 .track-header-item {
   height: 44px;
   border-bottom: 1px solid var(--border-subtle);
-  padding: 0 7px;
+  padding: 0 6px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -738,10 +738,11 @@ kbd {
 
 .track-toggles {
   display: flex;
-  gap: 3px;
+  gap: 2px;
+  flex-shrink: 0;
 }
 .track-toggle-btn {
-  width: 21px;
+  width: 20px;
   height: 20px;
   border-radius: 3px;
   border: 1px solid var(--border-subtle);
@@ -756,6 +757,11 @@ kbd {
   background: rgba(235, 87, 87, 0.22);
   border-color: rgba(235, 87, 87, 0.6);
   color: #ff8080;
+}
+.track-toggle-btn.solo-active {
+  background: rgba(242, 169, 59, 0.25);
+  border-color: rgba(242, 169, 59, 0.75);
+  color: #ffd37a;
 }
 
 .timeline-scroll-area {

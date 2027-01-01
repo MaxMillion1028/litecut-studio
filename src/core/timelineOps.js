@@ -107,6 +107,7 @@ export function createMediaClip({
   nameOverride = null,
   startTime = 0,
   duration,
+  volume = 1.0,
   linkedGroupId = null,
 } = {}) {
   const effectiveType = clipTypeOverride || media.type;
@@ -126,9 +127,9 @@ export function createMediaClip({
     startTime: Math.max(0, Number(startTime.toFixed(3))),
     duration: finalDuration,
     sourceOffset: 0,
-    fitMode: 'contain', // 'contain' | 'cover'
+    fitMode: 'contain',
     crop: { top: 0, bottom: 0, left: 0, right: 0 },
-    volume: 1.0,
+    volume: Number(volume),
     muted: false,
     fadeIn: 0,
     fadeOut: 0,
@@ -139,7 +140,7 @@ export function createMediaClip({
 
 /**
  * Adds a new track of type ('subtitle' | 'video' | 'audio') in standard DaVinci vertical order:
- * Subtitle tracks on top -> Video tracks in middle (higher V overlays lower V) -> Audio tracks on bottom.
+ * Subtitle tracks on top -> Video tracks in middle -> Audio tracks on bottom.
  */
 export function addTrack(tracks, type = 'video') {
   const prefixMap = { subtitle: 'T', video: 'V', audio: 'A' };
@@ -158,6 +159,7 @@ export function addTrack(tracks, type = 'video') {
     type,
     name: `${prefix}${nextNum} ${labelMap[type] || '軌道'}`,
     muted: false,
+    solo: false,
     locked: false,
   };
 
@@ -173,13 +175,9 @@ export function addTrack(tracks, type = 'video') {
       ...tracks.slice(firstNonSubIdx),
     ];
   }
-  // audio appends to bottom
   return [...tracks, newTrack];
 }
 
-/**
- * Removes a track and its clips (keeps at least 1 track in project).
- */
 export function removeTrack(tracks, clips, trackId) {
   if (tracks.length <= 1) {
     return { tracks, clips, removed: false };
@@ -194,19 +192,58 @@ export function removeTrack(tracks, clips, trackId) {
   };
 }
 
-function hasRangeOverlap(clips, trackId, start, end) {
+export function hasRangeOverlap(clips, trackId, start, end, excludeClipId = null) {
   return clips.some((c) => {
-    if (c.trackId !== trackId) return false;
+    if (c.trackId !== trackId || c.id === excludeClipId) return false;
     const cStart = c.startTime;
     const cEnd = c.startTime + c.duration;
-    return start < cEnd - 0.02 && end > cStart + 0.02;
+    return start < cEnd - 0.015 && end > cStart + 0.015;
   });
 }
 
 /**
- * Inserts media onto the timeline.
- * When media.type === 'video', automatically separates the video visual clip onto a Video track
- * and its audio stream onto an Audio track (creating tracks automatically if needed).
+ * Finds an unlocked track of `trackType` that has NO overlapping clips in `[start, end]`,
+ * preferring `preferredTrackId` first. If every existing unlocked track of that type is occupied
+ * in `[start, end]`, automatically creates a new track so clips NEVER overwrite/cover each other!
+ */
+function resolveFreeTrackOrCreate(tracks, clips, trackType, start, end, preferredTrackId = null) {
+  let nextTracks = tracks;
+
+  if (preferredTrackId) {
+    const pref = nextTracks.find(
+      (t) => t.id === preferredTrackId && t.type === trackType && !t.locked
+    );
+    if (pref && !hasRangeOverlap(clips, pref.id, start, end)) {
+      return { tracks: nextTracks, track: pref };
+    }
+  }
+
+  const candidates =
+    trackType === 'video'
+      ? [...nextTracks].reverse().filter((t) => t.type === 'video' && !t.locked)
+      : nextTracks.filter((t) => t.type === trackType && !t.locked);
+
+  const freeExisting = candidates.find((t) => !hasRangeOverlap(clips, t.id, start, end));
+  if (freeExisting) {
+    return { tracks: nextTracks, track: freeExisting };
+  }
+
+  // All existing unlocked tracks of this type have an overlapping clip -> auto-create a parallel track!
+  nextTracks = addTrack(nextTracks, trackType);
+  const newlyAdded =
+    trackType === 'audio'
+      ? nextTracks[nextTracks.length - 1]
+      : nextTracks.find(
+          (t) => t.type === trackType && !tracks.some((old) => old.id === t.id)
+        );
+  return { tracks: nextTracks, track: newlyAdded };
+}
+
+/**
+ * Inserts media onto the timeline:
+ * 1. Videos automatically separate into a Video clip (V-track) + an Audio clip (A-track) without overwriting any existing audio track!
+ * 2. Standalone extra Audio files (BGM / SFX / Voiceover) automatically place on a FREE parallel audio track (A2, A3, auto-creating if needed)
+ *    at `startTime ?? playheadTime` so multiple audio tracks play SIMULTANEOUSLY without ever covering or overwriting the video's audio track!
  */
 export function insertMediaSeparated({
   tracks,
@@ -214,35 +251,47 @@ export function insertMediaSeparated({
   media,
   preferredTrackId = null,
   startTime = null,
+  playheadTime = 0,
 } = {}) {
   let nextTracks = tracks.map((t) => ({ ...t }));
   let nextClips = clips.map(cloneClip);
 
   if (media.type === 'video') {
-    // 1. Resolve target video track
-    let videoTrack =
+    let baseVideoTrack =
       nextTracks.find(
         (t) => t.id === preferredTrackId && t.type === 'video' && !t.locked
-      ) ||
-      [...nextTracks].reverse().find((t) => t.type === 'video' && !t.locked); // Prefer V1 (bottom-most video track)
+      ) || [...nextTracks].reverse().find((t) => t.type === 'video' && !t.locked);
 
-    if (!videoTrack) {
+    if (!baseVideoTrack) {
       nextTracks = addTrack(nextTracks, 'video');
-      videoTrack = nextTracks.find((t) => t.type === 'video');
+      baseVideoTrack = nextTracks.find((t) => t.type === 'video');
     }
 
-    // Compute append time if startTime not explicitly dropped
     let insertTime = startTime;
     if (insertTime === null || insertTime === undefined) {
       let maxEnd = 0;
       for (const c of nextClips) {
-        if (c.trackId === videoTrack.id) {
+        if (c.trackId === baseVideoTrack.id) {
           maxEnd = Math.max(maxEnd, c.startTime + c.duration);
         }
       }
       insertTime = maxEnd;
     }
     insertTime = Number(Math.max(0, insertTime).toFixed(3));
+    const clipDur = Math.max(MIN_CLIP_DURATION, Number((media.duration || 5.0).toFixed(3)));
+    const endT = insertTime + clipDur;
+
+    // Ensure video track itself has no overlap at [insertTime, endT]
+    const vResolved = resolveFreeTrackOrCreate(
+      nextTracks,
+      nextClips,
+      'video',
+      insertTime,
+      endT,
+      baseVideoTrack.id
+    );
+    nextTracks = vResolved.tracks;
+    const videoTrack = vResolved.track;
 
     const groupId = makeId('grp');
     const videoClip = createMediaClip({
@@ -251,30 +300,31 @@ export function insertMediaSeparated({
       clipTypeOverride: 'video',
       nameOverride: media.name,
       startTime: insertTime,
+      duration: clipDur,
       linkedGroupId: groupId,
     });
     nextClips.push(videoClip);
 
     let audioClip = null;
     if (media.hasAudio !== false) {
-      let audioTracks = nextTracks.filter((t) => t.type === 'audio' && !t.locked);
-      if (audioTracks.length === 0) {
-        nextTracks = addTrack(nextTracks, 'audio');
-        audioTracks = nextTracks.filter((t) => t.type === 'audio' && !t.locked);
-      }
-
-      const endT = insertTime + videoClip.duration;
-      const chosenAudioTrack =
-        audioTracks.find((t) => !hasRangeOverlap(nextClips, t.id, insertTime, endT)) ||
-        audioTracks[0];
+      const aResolved = resolveFreeTrackOrCreate(
+        nextTracks,
+        nextClips,
+        'audio',
+        insertTime,
+        endT,
+        null
+      );
+      nextTracks = aResolved.tracks;
 
       audioClip = createMediaClip({
-        trackId: chosenAudioTrack.id,
+        trackId: aResolved.track.id,
         media,
         clipTypeOverride: 'audio',
         nameOverride: `${media.name} [音訊]`,
         startTime: insertTime,
-        duration: videoClip.duration,
+        duration: clipDur,
+        volume: 1.0,
         linkedGroupId: groupId,
       });
       nextClips.push(audioClip);
@@ -286,57 +336,112 @@ export function insertMediaSeparated({
       clips: nextClips,
       primaryClipId: videoClip.id,
       audioClipId: audioClip?.id || null,
+      targetTrackName: videoTrack.name,
+      audioTrackName: audioClip
+        ? nextTracks.find((t) => t.id === audioClip.trackId)?.name
+        : null,
     };
   }
 
-  // Image or standalone Audio
-  const neededTrackType = media.type === 'audio' ? 'audio' : 'video';
-  let targetTrack =
-    nextTracks.find(
-      (t) => t.id === preferredTrackId && t.type === neededTrackType && !t.locked
-    ) ||
-    (neededTrackType === 'video'
-      ? [...nextTracks].reverse().find((t) => t.type === 'video' && !t.locked)
-      : nextTracks.find((t) => t.type === 'audio' && !t.locked));
+  if (media.type === 'audio') {
+    // Place extra audio at explicit drop startTime OR current playhead (default 0s) so it plays IN PARALLEL with video!
+    const insertTime = Number(
+      Math.max(0, startTime !== null && startTime !== undefined ? startTime : playheadTime || 0).toFixed(3)
+    );
+    const clipDur = Math.max(MIN_CLIP_DURATION, Number((media.duration || 5.0).toFixed(3)));
+    const endT = insertTime + clipDur;
 
-  if (!targetTrack) {
-    nextTracks = addTrack(nextTracks, neededTrackType);
-    targetTrack = nextTracks.find((t) => t.type === neededTrackType);
+    // Check if there is already another audio clip (e.g. video's original dialogue on A1) playing during [insertTime, endT]
+    const hasConcurrentAudio = nextClips.some((c) => {
+      if (c.type !== 'audio') return false;
+      const cEnd = c.startTime + c.duration;
+      return insertTime < cEnd - 0.02 && endT > c.startTime + 0.02;
+    });
+
+    const aResolved = resolveFreeTrackOrCreate(
+      nextTracks,
+      nextClips,
+      'audio',
+      insertTime,
+      endT,
+      preferredTrackId
+    );
+    nextTracks = aResolved.tracks;
+
+    // When added alongside existing video audio, default extra BGM/audio track to 55% balanced mix
+    // so both tracks are clearly heard together without drowning out the video's voice!
+    const initialVol = hasConcurrentAudio ? 0.55 : 1.0;
+
+    const clip = createMediaClip({
+      trackId: aResolved.track.id,
+      media,
+      startTime: insertTime,
+      duration: clipDur,
+      volume: initialVol,
+    });
+    nextClips.push(clip);
+
+    return {
+      tracks: nextTracks,
+      clips: nextClips,
+      primaryClipId: clip.id,
+      audioClipId: clip.id,
+      targetTrackName: aResolved.track.name,
+      autoBalancedMix: hasConcurrentAudio,
+    };
+  }
+
+  // Image media
+  let baseImgTrack =
+    nextTracks.find((t) => t.id === preferredTrackId && t.type === 'video' && !t.locked) ||
+    [...nextTracks].reverse().find((t) => t.type === 'video' && !t.locked);
+
+  if (!baseImgTrack) {
+    nextTracks = addTrack(nextTracks, 'video');
+    baseImgTrack = nextTracks.find((t) => t.type === 'video');
   }
 
   let insertTime = startTime;
   if (insertTime === null || insertTime === undefined) {
     let maxEnd = 0;
     for (const c of nextClips) {
-      if (c.trackId === targetTrack.id) {
+      if (c.trackId === baseImgTrack.id) {
         maxEnd = Math.max(maxEnd, c.startTime + c.duration);
       }
     }
     insertTime = maxEnd;
   }
+  insertTime = Number(Math.max(0, insertTime).toFixed(3));
+  const imgDur = 4.0;
+
+  const imgResolved = resolveFreeTrackOrCreate(
+    nextTracks,
+    nextClips,
+    'video',
+    insertTime,
+    insertTime + imgDur,
+    baseImgTrack.id
+  );
+  nextTracks = imgResolved.tracks;
 
   const clip = createMediaClip({
-    trackId: targetTrack.id,
+    trackId: imgResolved.track.id,
     media,
-    startTime: Math.max(0, insertTime),
+    startTime: insertTime,
+    duration: imgDur,
   });
   nextClips.push(clip);
-  if (neededTrackType === 'video') {
-    nextClips = reconcileAdjacentVideoTransitions(nextClips);
-  }
+  nextClips = reconcileAdjacentVideoTransitions(nextClips);
 
   return {
     tracks: nextTracks,
     clips: nextClips,
     primaryClipId: clip.id,
     audioClipId: null,
+    targetTrackName: imgResolved.track.name,
   };
 }
 
-/**
- * Applies a transition change to either 'in' (head) or 'out' (tail) of a visual clip,
- * AND automatically echoes/synchronizes it with the adjacent clip's matching tail or head!
- */
 export function applyLinkedTransition(clips, clipId, side, patch) {
   const next = clips.map(cloneClip);
   const target = next.find((c) => c.id === clipId);
@@ -381,10 +486,6 @@ export function applyLinkedTransition(clips, clipId, side, patch) {
   return next;
 }
 
-/**
- * Ensures any two touching visual clips on the same track keep their tail/head transitions
- * echoed in harmony after moves, trims, or ripple deletes.
- */
 export function reconcileAdjacentVideoTransitions(clips) {
   const next = clips.map(cloneClip);
   const byTrack = new Map();
@@ -415,9 +516,6 @@ export function reconcileAdjacentVideoTransitions(clips) {
   return next;
 }
 
-/**
- * Splits a clip cleanly into two clips at splitTime (DaVinci Blade 'B' tool).
- */
 export function splitClipAtTime(clips, clipId, splitTime, idGenerator = () => makeId('clip')) {
   const idx = clips.findIndex((c) => c.id === clipId);
   if (idx === -1) return { clips, split: false, newClipIds: [] };
@@ -447,10 +545,6 @@ export function splitClipAtTime(clips, clipId, splitTime, idGenerator = () => ma
   return { clips: next, split: true, newClipIds: [left.id, right.id] };
 }
 
-/**
- * Trims either the 'left' (In point) or 'right' (Out point) edge of a clip,
- * enforcing source duration limits for finite media (video/audio).
- */
 export function trimClipEdge(clips, clipId, edge, targetEdgeTime, maxSourceDuration = Infinity) {
   const trimmed = clips.map((clip) => {
     if (clip.id !== clipId) return clip;
@@ -488,28 +582,79 @@ export function trimClipEdge(clips, clipId, edge, targetEdgeTime, maxSourceDurat
 }
 
 /**
- * Moves a clip to a new start time and optionally a compatible track.
+ * Moves a clip to a new start time and optionally a compatible track,
+ * preventing two clips on the EXACT SAME track from overlapping and hiding each other!
  */
 export function moveClip(clips, clipId, newStartTime, newTrackId = null, tracks = []) {
+  const target = clips.find((c) => c.id === clipId);
+  if (!target) return clips;
+
+  let resolvedTrackId = target.trackId;
+  if (newTrackId && newTrackId !== target.trackId) {
+    const destTrack = tracks.find((t) => t.id === newTrackId);
+    if (destTrack && !destTrack.locked && isClipCompatibleWithTrack(target.type, destTrack.type)) {
+      resolvedTrackId = newTrackId;
+    }
+  }
+
+  let candidateStart = Math.max(0, newStartTime);
+  const dur = target.duration;
+
+  // Prevent burying another clip on the same track: if candidateStart overlaps an existing clip on resolvedTrackId,
+  // snap cleanly to the nearest non-overlapping edge on that track (or keep current track if cross-track target is blocked)
+  if (hasRangeOverlap(clips, resolvedTrackId, candidateStart, candidateStart + dur, clipId)) {
+    const blockers = clips
+      .filter((c) => c.trackId === resolvedTrackId && c.id !== clipId)
+      .sort((a, b) => a.startTime - b.startTime);
+
+    let foundCleanSpot = null;
+    for (const b of blockers) {
+      const bStart = b.startTime;
+      const bEnd = b.startTime + b.duration;
+      if (candidateStart < bEnd && candidateStart + dur > bStart) {
+        const snapBefore = bStart - dur;
+        const snapAfter = bEnd;
+        const distBefore = Math.abs(candidateStart - snapBefore);
+        const distAfter = Math.abs(candidateStart - snapAfter);
+
+        if (
+          snapBefore >= 0 &&
+          distBefore <= distAfter &&
+          !hasRangeOverlap(clips, resolvedTrackId, snapBefore, snapBefore + dur, clipId)
+        ) {
+          foundCleanSpot = snapBefore;
+        } else if (
+          !hasRangeOverlap(clips, resolvedTrackId, snapAfter, snapAfter + dur, clipId)
+        ) {
+          foundCleanSpot = snapAfter;
+        }
+        break;
+      }
+    }
+
+    if (foundCleanSpot !== null) {
+      candidateStart = foundCleanSpot;
+    } else if (resolvedTrackId !== target.trackId) {
+      // Cross-track target lane has no room here -> stay on original track so we never overwrite the other track's clip!
+      resolvedTrackId = target.trackId;
+      if (hasRangeOverlap(clips, resolvedTrackId, candidateStart, candidateStart + dur, clipId)) {
+        candidateStart = target.startTime;
+      }
+    } else {
+      candidateStart = target.startTime;
+    }
+  }
+
   const moved = clips.map((clip) => {
     if (clip.id !== clipId) return clip;
     const next = cloneClip(clip);
-    next.startTime = Number(Math.max(0, newStartTime).toFixed(4));
-    if (newTrackId && newTrackId !== clip.trackId) {
-      const destTrack = tracks.find((t) => t.id === newTrackId);
-      if (destTrack && !destTrack.locked && isClipCompatibleWithTrack(clip.type, destTrack.type)) {
-        next.trackId = newTrackId;
-      }
-    }
+    next.startTime = Number(Math.max(0, candidateStart).toFixed(4));
+    next.trackId = resolvedTrackId;
     return next;
   });
   return reconcileAdjacentVideoTransitions(moved);
 }
 
-/**
- * Deletes a clip. When ripple is true (DaVinci Shift+Backspace), shifts subsequent clips
- * on the same track left to close the removed clip's duration gap.
- */
 export function deleteClip(clips, clipId, { ripple = false } = {}) {
   const target = clips.find((c) => c.id === clipId);
   if (!target) return clips;
@@ -529,9 +674,6 @@ export function deleteClip(clips, clipId, { ripple = false } = {}) {
   return reconcileAdjacentVideoTransitions(remaining);
 }
 
-/**
- * Magnetic snapping to playhead, timeline zero, and other clip boundaries.
- */
 export function findSnapTime(
   clips,
   candidateTime,

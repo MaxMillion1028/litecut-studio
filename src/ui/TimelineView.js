@@ -459,6 +459,7 @@ export function mountTimelineView(container, store, transportActions) {
     renderRuler(totalWidthPx, pxPerSec);
 
     const canDeleteTrack = timeline.tracks.length > 1;
+    const anyAudioSolo = timeline.tracks.some((t) => t.type === 'audio' && Boolean(t.solo));
     headersListEl.innerHTML = '';
     for (const track of timeline.tracks) {
       const h = document.createElement('div');
@@ -469,8 +470,13 @@ export function mountTimelineView(container, store, transportActions) {
           <span>${track.name}</span>
         </div>
         <div class="track-toggles">
+          ${
+            track.type === 'audio'
+              ? `<button class="track-toggle-btn btn-solo ${track.solo ? 'solo-active' : ''}" title="獨奏此音軌 (Solo) — 單獨試聽此軌，取消後恢復多軌同時播放">S</button>`
+              : ''
+          }
           <button class="track-toggle-btn btn-mute ${track.muted ? 'active' : ''}" title="${
-            track.type === 'audio' ? '軌道靜音' : '隱藏此軌'
+            track.type === 'audio' ? '軌道靜音 (Mute)' : '隱藏此軌'
           }">M</button>
           <button class="track-toggle-btn btn-lock ${track.locked ? 'active' : ''}" title="鎖定軌道防止誤觸">L</button>
           <button class="track-toggle-btn btn-del-track" ${
@@ -478,6 +484,22 @@ export function mountTimelineView(container, store, transportActions) {
           } title="刪除此軌道（可按 ⌘+Z 復原）">✕</button>
         </div>
       `;
+
+      const btnSolo = h.querySelector('.btn-solo');
+      if (btnSolo) {
+        btnSolo.addEventListener('click', () => {
+          const nextSolo = !track.solo;
+          store.commitTimeline(
+            (draft) => {
+              const t = draft.tracks.find((item) => item.id === track.id);
+              if (t) t.solo = nextSolo;
+            },
+            nextSolo
+              ? `已獨奏「${track.name}」（再次點擊 S 即可恢復所有音軌同時混音播放）`
+              : `已恢復多音軌同時混音播放`
+          );
+        });
+      }
 
       h.querySelector('.btn-mute').addEventListener('click', () => {
         store.commitTimeline((draft) => {
@@ -523,10 +545,12 @@ export function mountTimelineView(container, store, transportActions) {
         isClipCompatibleWithTrack(activeDragInfo.clipType, track.type);
       const isHoveredTarget =
         isCompatibleWhileDragging && activeDragInfo.hoveredTrackId === track.id;
+      const effMuted =
+        track.muted || (track.type === 'audio' && anyAudioSolo && !track.solo);
 
       lane.className = [
         'track-lane',
-        track.muted ? 'muted-lane' : '',
+        effMuted ? 'muted-lane' : '',
         isCompatibleWhileDragging ? 'compatible-lane' : '',
         isHoveredTarget ? 'drag-hover' : '',
       ]
@@ -570,26 +594,28 @@ export function mountTimelineView(container, store, transportActions) {
         }
 
         let createdPrimaryId = null;
-        store.commitTimeline(
-          (draft) => {
-            const res = insertMediaSeparated({
-              tracks: draft.tracks,
-              clips: draft.clips,
-              media,
-              preferredTrackId: track.type === 'video' ? track.id : null,
-              startTime: dropSec,
-            });
-            draft.tracks = res.tracks;
-            draft.clips = res.clips;
-            createdPrimaryId = res.primaryClipId;
-          },
-          media.type === 'video'
-            ? `已將「${media.name}」自動分離放入影片軌與音訊軌`
-            : `已將「${media.name}」放上 ${track.name}`
-        );
+        let dropMsg = '';
+        store.commitTimeline((draft) => {
+          const res = insertMediaSeparated({
+            tracks: draft.tracks,
+            clips: draft.clips,
+            media,
+            preferredTrackId: track.id,
+            startTime: dropSec,
+            playheadTime: dropSec,
+          });
+          draft.tracks = res.tracks;
+          draft.clips = res.clips;
+          createdPrimaryId = res.primaryClipId;
+          dropMsg =
+            media.type === 'video'
+              ? `已將「${media.name}」分離至 ${res.targetTrackName} 與 ${res.audioTrackName || '音訊軌'}`
+              : `已將「${media.name}」放入 ${res.targetTrackName || track.name}（不會覆蓋既有音軌，可多軌同時播放）`;
+        }, null);
 
         store.updateUI((prev) => ({
           selectedClipId: createdPrimaryId,
+          statusMessage: dropMsg,
           seekGeneration: (prev.seekGeneration || 0) + 1,
         }));
       });
@@ -612,10 +638,13 @@ export function mountTimelineView(container, store, transportActions) {
 
         let waveHtml = '';
         if (clip.type === 'audio' && peaks.length > 0) {
+          const volScale = Math.min(1.25, Math.max(0.18, clip.volume ?? 1));
           const bars = [];
           for (let i = 0; i < barCount; i++) {
             const pIdx = Math.min(peaks.length - 1, Math.floor((i / barCount) * peaks.length));
-            const hPct = Math.round(Math.max(12, peaks[pIdx] * 100 * (clip.muted ? 0.15 : 1)));
+            const hPct = Math.round(
+              Math.min(100, Math.max(10, peaks[pIdx] * 100 * (clip.muted ? 0.15 : volScale)))
+            );
             bars.push(`<span class="wave-bar" style="height:${hPct}%"></span>`);
           }
           waveHtml = `<div class="clip-wave-row">${bars.join('')}</div>`;
@@ -640,12 +669,16 @@ export function mountTimelineView(container, store, transportActions) {
 
         const tInLabel = tInW >= 22 ? getTransitionShortLabel(tInType) : '';
         const tOutLabel = tOutW >= 22 ? getTransitionShortLabel(tOutType) : '';
+        const volBadge =
+          clip.type === 'audio' && !clip.muted
+            ? `<span style="margin-left:auto;font-family:var(--font-mono);font-size:9.5px;opacity:0.86;">${Math.round((clip.volume ?? 1) * 100)}%</span>`
+            : '';
 
         clipEl.innerHTML = `
           ${tInW > 2 ? `<div class="clip-transition-tag in" style="width:${tInW}px">${tInLabel}</div>` : ''}
           ${tOutW > 2 ? `<div class="clip-transition-tag out" style="width:${tOutW}px">${tOutLabel}</div>` : ''}
           <div class="trim-handle left" title="拖曳左緣自由裁剪起點與長短"></div>
-          <div class="clip-header">${clip.muted ? '🔇 ' : ''}${clip.name.replace(/</g, '&lt;')}</div>
+          <div class="clip-header"><span>${clip.muted ? '🔇 ' : ''}${clip.name.replace(/</g, '&lt;')}</span>${volBadge}</div>
           ${waveHtml}
           <div class="trim-handle right" title="拖曳右緣自由拉長或縮短片段"></div>
         `;

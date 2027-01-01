@@ -1,9 +1,11 @@
 /**
- * Local Project & Binary Media Vault Auto-Backup Manager (v3).
+ * Non-Blocking Local Project & Binary Media Vault Auto-Backup Manager (v4).
  *
- * Solves "待重新連結本機素材" completely by persisting the actual imported File / Blob objects
- * (and FileSystemFileHandles when available) directly inside an IndexedDB Binary Media Vault
- * (`media_vault`) alongside automatic 15-minute local `.litecut.json` backups and debounced live saves!
+ * Guarantees:
+ * - Every IndexedDB open/read/write has a strict timeout + onblocked + onversionchange release
+ *   so a previous crashed or closed tab can NEVER lock or prevent the page from opening!
+ * - Large media files are stored via zero-copy Blob structured clone in IndexedDB (capped safely),
+ *   never base64-encoded on the main thread if > 2 MB.
  */
 
 export const AUTO_BACKUP_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
@@ -11,12 +13,41 @@ const IDB_NAME = 'litecut_autobackup_db';
 const IDB_VERSION = 2;
 const IDB_STORE_BACKUPS = 'backups';
 const IDB_STORE_MEDIA = 'media_vault';
+const MAX_VAULT_BLOB_BYTES = 350 * 1024 * 1024; // 350 MB max single-blob IDB store guard
+
+function withTimeout(promise, ms, fallbackValue = null) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallbackValue);
+      }
+    }, ms);
+
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallbackValue);
+        }
+      });
+  });
+}
 
 function makeMediaFingerprint(name, sizeBytes, type) {
   return `${name || ''}::${sizeBytes || 0}::${type || ''}`;
 }
 
-function openBackupIDB() {
+function openBackupIDBRaw() {
   return new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') {
       resolve(null);
@@ -34,7 +65,19 @@ function openBackupIDB() {
           mediaStore.createIndex('by_fingerprint', 'fingerprint', { unique: false });
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onblocked = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        // Immediately close if another tab upgrades or resets DB so we NEVER block page reloads!
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+        };
+        resolve(db);
+      };
       req.onerror = () => resolve(null);
     } catch {
       resolve(null);
@@ -42,129 +85,203 @@ function openBackupIDB() {
   });
 }
 
-async function writeSnapshotToIDB(key, payload) {
-  const db = await openBackupIDB();
-  if (!db) return false;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE_BACKUPS, 'readwrite');
-      tx.objectStore(IDB_STORE_BACKUPS).put(payload, key);
-      tx.oncomplete = () => {
-        db.close();
-        resolve(true);
-      };
-      tx.onerror = () => {
-        db.close();
+function openBackupIDB(timeoutMs = 1800) {
+  return withTimeout(openBackupIDBRaw(), timeoutMs, null);
+}
+
+export async function clearLocalBackupDatabase() {
+  if (typeof indexedDB === 'undefined') return;
+  await withTimeout(
+    new Promise((resolve) => {
+      try {
+        const req = indexedDB.deleteDatabase(IDB_NAME);
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => resolve(false);
+        req.onblocked = () => resolve(false);
+      } catch {
         resolve(false);
-      };
-    } catch {
-      db.close();
-      resolve(false);
-    }
-  });
+      }
+    }),
+    1500,
+    false
+  );
+}
+
+async function writeSnapshotToIDB(key, payload) {
+  const db = await openBackupIDB(2000);
+  if (!db) return false;
+  return withTimeout(
+    new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE_BACKUPS, 'readwrite');
+        tx.objectStore(IDB_STORE_BACKUPS).put(payload, key);
+        tx.oncomplete = () => {
+          try {
+            db.close();
+          } catch {}
+          resolve(true);
+        };
+        tx.onerror = () => {
+          try {
+            db.close();
+          } catch {}
+          resolve(false);
+        };
+        tx.onabort = () => {
+          try {
+            db.close();
+          } catch {}
+          resolve(false);
+        };
+      } catch {
+        try {
+          db.close();
+        } catch {}
+        resolve(false);
+      }
+    }),
+    2500,
+    false
+  );
 }
 
 export async function readLatestSnapshotFromIDB() {
-  const db = await openBackupIDB();
+  const db = await openBackupIDB(1500);
   if (!db) return null;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE_BACKUPS, 'readonly');
-      const req = tx.objectStore(IDB_STORE_BACKUPS).get('latest_project');
-      req.onsuccess = () => {
-        db.close();
-        resolve(req.result || null);
-      };
-      req.onerror = () => {
-        db.close();
+  return withTimeout(
+    new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE_BACKUPS, 'readonly');
+        const req = tx.objectStore(IDB_STORE_BACKUPS).get('latest_project');
+        req.onsuccess = () => {
+          try {
+            db.close();
+          } catch {}
+          resolve(req.result || null);
+        };
+        req.onerror = () => {
+          try {
+            db.close();
+          } catch {}
+          resolve(null);
+        };
+      } catch {
+        try {
+          db.close();
+        } catch {}
         resolve(null);
-      };
-    } catch {
-      db.close();
-      resolve(null);
-    }
-  });
+      }
+    }),
+    1500,
+    null
+  );
 }
 
-/**
- * Stores a media item's raw File/Blob (and optional FileSystemFileHandle) in IndexedDB
- * so auto-saved projects reconnect all videos, audio, and images automatically with zero prompts!
- */
 export async function saveMediaItemToVault(mediaItem) {
-  if (!mediaItem?.id || !mediaItem?.file) return false;
-  const db = await openBackupIDB();
+  if (!mediaItem?.id || (!mediaItem?.file && !mediaItem?.fileHandle)) return false;
+  const size = mediaItem.sizeBytes || mediaItem.file?.size || 0;
+  // Store raw File blob when <= 350 MB; for ultra-large files store FileSystemFileHandle without duplicating multi-GB blob
+  const storeBlob = size <= MAX_VAULT_BLOB_BYTES ? mediaItem.file || null : null;
+  if (!storeBlob && !mediaItem.fileHandle) return false;
+
+  const db = await openBackupIDB(2000);
   if (!db) return false;
 
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE_MEDIA, 'readwrite');
-      tx.objectStore(IDB_STORE_MEDIA).put({
-        id: mediaItem.id,
-        fingerprint: makeMediaFingerprint(mediaItem.name, mediaItem.sizeBytes, mediaItem.type),
-        name: mediaItem.name,
-        type: mediaItem.type,
-        sizeBytes: mediaItem.sizeBytes || mediaItem.file.size || 0,
-        fileBlob: mediaItem.file,
-        fileHandle: mediaItem.fileHandle || null,
-        savedAt: Date.now(),
-      });
-      tx.oncomplete = () => {
-        db.close();
-        resolve(true);
-      };
-      tx.onerror = () => {
-        db.close();
+  return withTimeout(
+    new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE_MEDIA, 'readwrite');
+        tx.objectStore(IDB_STORE_MEDIA).put({
+          id: mediaItem.id,
+          fingerprint: makeMediaFingerprint(mediaItem.name, size, mediaItem.type),
+          name: mediaItem.name,
+          type: mediaItem.type,
+          sizeBytes: size,
+          fileBlob: storeBlob,
+          fileHandle: mediaItem.fileHandle || null,
+          savedAt: Date.now(),
+        });
+        tx.oncomplete = () => {
+          try {
+            db.close();
+          } catch {}
+          resolve(true);
+        };
+        tx.onerror = () => {
+          try {
+            db.close();
+          } catch {}
+          resolve(false);
+        };
+      } catch {
+        try {
+          db.close();
+        } catch {}
         resolve(false);
-      };
-    } catch {
-      db.close();
-      resolve(false);
-    }
-  });
+      }
+    }),
+    4000,
+    false
+  );
 }
 
 async function lookupMediaRecordInVault(descriptor) {
-  const db = await openBackupIDB();
+  const db = await openBackupIDB(1800);
   if (!db) return null;
 
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE_MEDIA, 'readonly');
-      const store = tx.objectStore(IDB_STORE_MEDIA);
-      const byIdReq = store.get(descriptor.id);
+  return withTimeout(
+    new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE_MEDIA, 'readonly');
+        const store = tx.objectStore(IDB_STORE_MEDIA);
+        const byIdReq = store.get(descriptor.id);
 
-      byIdReq.onsuccess = () => {
-        if (byIdReq.result?.fileBlob || byIdReq.result?.fileHandle) {
-          db.close();
-          resolve(byIdReq.result);
-          return;
-        }
-        // Fallback: lookup by name + sizeBytes + type fingerprint (e.g. when loading an older .json backup!)
-        const fp = makeMediaFingerprint(descriptor.name, descriptor.sizeBytes, descriptor.type);
-        if (store.indexNames.contains('by_fingerprint')) {
-          const idxReq = store.index('by_fingerprint').get(fp);
-          idxReq.onsuccess = () => {
-            db.close();
-            resolve(idxReq.result || null);
-          };
-          idxReq.onerror = () => {
-            db.close();
+        byIdReq.onsuccess = () => {
+          if (byIdReq.result?.fileBlob || byIdReq.result?.fileHandle) {
+            try {
+              db.close();
+            } catch {}
+            resolve(byIdReq.result);
+            return;
+          }
+          const fp = makeMediaFingerprint(descriptor.name, descriptor.sizeBytes, descriptor.type);
+          if (store.indexNames.contains('by_fingerprint')) {
+            const idxReq = store.index('by_fingerprint').get(fp);
+            idxReq.onsuccess = () => {
+              try {
+                db.close();
+              } catch {}
+              resolve(idxReq.result || null);
+            };
+            idxReq.onerror = () => {
+              try {
+                db.close();
+              } catch {}
+              resolve(null);
+            };
+          } else {
+            try {
+              db.close();
+            } catch {}
             resolve(null);
-          };
-        } else {
-          db.close();
+          }
+        };
+        byIdReq.onerror = () => {
+          try {
+            db.close();
+          } catch {}
           resolve(null);
-        }
-      };
-      byIdReq.onerror = () => {
-        db.close();
+        };
+      } catch {
+        try {
+          db.close();
+        } catch {}
         resolve(null);
-      };
-    } catch {
-      db.close();
-      resolve(null);
-    }
-  });
+      }
+    }),
+    2500,
+    null
+  );
 }
 
 function blobToBase64DataUrl(blob) {
@@ -182,11 +299,6 @@ async function dataUrlToFile(dataUrl, filename, mimeType) {
   return new File([blob], filename, { type: mimeType || blob.type });
 }
 
-/**
- * Rehydrates all media items for a restored backup payload using:
- * 1) IndexedDB Binary Media Vault (works for multi-hundred-MB local video files!)
- * 2) Embedded dataUrl inside .litecut.json (for compact files <= 12 MB so portable JSON backups are 100% self-contained!)
- */
 export async function rehydrateBackupMediaItems(payload, loadLocalMediaFileFn) {
   const descriptors = Array.isArray(payload?.mediaDescriptors) ? payload.mediaDescriptors : [];
   const restoredItems = [];
@@ -195,7 +307,6 @@ export async function rehydrateBackupMediaItems(payload, loadLocalMediaFileFn) {
     let fileObj = null;
     let handleObj = null;
 
-    // 1. Check IndexedDB binary vault first (zero decode cost, handles large videos)
     const vaultRec = await lookupMediaRecordInVault(desc);
     if (vaultRec) {
       handleObj = vaultRec.fileHandle || null;
@@ -215,7 +326,6 @@ export async function rehydrateBackupMediaItems(payload, loadLocalMediaFileFn) {
       }
     }
 
-    // 2. Check embedded portable dataUrl inside .litecut.json backup file
     if (!fileObj && desc.embeddedDataUrl) {
       try {
         fileObj = await dataUrlToFile(desc.embeddedDataUrl, desc.name, desc.mimeType);
@@ -226,17 +336,17 @@ export async function rehydrateBackupMediaItems(payload, loadLocalMediaFileFn) {
 
     if (fileObj) {
       try {
-        const loaded = await loadLocalMediaFileFn(fileObj);
-        const linkedItem = {
-          ...loaded,
-          id: desc.id, // Preserve exact timeline mediaId so all V1/A1 clips link instantaneously!
-          fileHandle: handleObj,
-        };
-        restoredItems.push(linkedItem);
-        // Ensure vault also indexes under this exact desc.id
-        await saveMediaItemToVault(linkedItem);
+        const loaded = await withTimeout(loadLocalMediaFileFn(fileObj), 10000, null);
+        if (loaded) {
+          const linkedItem = {
+            ...loaded,
+            id: desc.id,
+            fileHandle: handleObj,
+          };
+          restoredItems.push(linkedItem);
+        }
       } catch {
-        // If browser cannot decode file, skip cleanly
+        // skip corrupted media cleanly
       }
     }
   }
@@ -250,21 +360,17 @@ function formatHHMM(date = new Date()) {
     .join(':');
 }
 
-/**
- * Serializes project backup.
- * When embedCompactMedia = true (for local .litecut.json file export), embeds files <= 15 MB
- * directly inside the JSON file while larger video files are linked seamlessly via IndexedDB Media Vault!
- */
 export async function serializeProjectBackupAsync(state, { embedCompactMedia = false } = {}) {
-  const MAX_EMBED_BYTES = 15 * 1024 * 1024; // 15 MB per file portable embed threshold
+  // Only base64-embed tiny assets <= 2 MB inside .json text so JSON.stringify never spikes RAM!
+  const MAX_EMBED_BYTES = 2 * 1024 * 1024;
   const mediaDescriptors = [];
 
   for (const m of state.mediaPool) {
-    // Always ensure every active media file is stored in IndexedDB Media Vault!
     await saveMediaItemToVault(m);
 
     let embeddedDataUrl = undefined;
-    if (embedCompactMedia && m.file && (m.sizeBytes || m.file.size || 0) <= MAX_EMBED_BYTES) {
+    const fSize = m.sizeBytes || m.file?.size || 0;
+    if (embedCompactMedia && m.file && fSize > 0 && fSize <= MAX_EMBED_BYTES) {
       embeddedDataUrl = (await blobToBase64DataUrl(m.file)) || undefined;
     }
 
@@ -276,7 +382,7 @@ export async function serializeProjectBackupAsync(state, { embedCompactMedia = f
       duration: m.duration,
       width: m.width || 0,
       height: m.height || 0,
-      sizeBytes: m.sizeBytes || m.file?.size || 0,
+      sizeBytes: fSize,
       hasAudio: m.hasAudio !== false,
       ...(embeddedDataUrl ? { embeddedDataUrl } : {}),
     });
@@ -284,7 +390,7 @@ export async function serializeProjectBackupAsync(state, { embedCompactMedia = f
 
   return {
     app: 'LiteCut Studio',
-    schemaVersion: 3,
+    schemaVersion: 4,
     savedAt: new Date().toISOString(),
     timeline: state.timeline,
     mediaDescriptors,
@@ -294,7 +400,7 @@ export async function serializeProjectBackupAsync(state, { embedCompactMedia = f
 export function createBackupManager(store) {
   let fileHandle = null;
   let boundFileName = '';
-  let mode = 'unbound'; // 'file-handle' | 'browser-download' | 'unbound'
+  let mode = 'unbound';
   let intervalTimer = null;
   let liveVaultDebounce = null;
   let lastBackupAt = null;
@@ -333,9 +439,8 @@ export function createBackupManager(store) {
     });
   }
 
-  // Automatically keep IndexedDB snapshot + binary media vault up to date 1.2s after any edit or media import!
   store.subscribe((state, reason) => {
-    if (!state.ui.projectInitialized) return;
+    if (!state.ui.projectInitialized || state.ui.exportModalOpen) return;
     if (reason === 'timeline' || reason === 'media') {
       if (liveVaultDebounce) clearTimeout(liveVaultDebounce);
       liveVaultDebounce = setTimeout(async () => {
@@ -347,7 +452,7 @@ export function createBackupManager(store) {
         } catch {
           // ignore background IDB write issue
         }
-      }, 1000);
+      }, 1200);
     }
   });
 
@@ -412,12 +517,10 @@ export function createBackupManager(store) {
 
     try {
       const state = store.getState();
-      // Always save lean snapshot + full File blobs to IndexedDB Media Vault
       const idbSnapshot = await serializeProjectBackupAsync(state, { embedCompactMedia: false });
       await writeSnapshotToIDB('latest_project', idbSnapshot);
 
       if (trigger !== 'idb-only') {
-        // For local disk .litecut.json file, also embed compact assets (<=15MB) directly so even moving the JSON is self-contained!
         const diskSnapshot = await serializeProjectBackupAsync(state, { embedCompactMedia: true });
         const jsonText = JSON.stringify(diskSnapshot, null, 2);
 
@@ -440,14 +543,14 @@ export function createBackupManager(store) {
       const hhmm = formatHHMM(lastBackupAt);
       const statusMsg =
         trigger === 'auto-15m'
-          ? `已執行每 15 分鐘自動備份（含素材自動連結）至「${boundFileName}」(${hhmm})`
+          ? `已執行每 15 分鐘自動備份至「${boundFileName}」(${hhmm})`
           : `已備份專案與素材連結至「${boundFileName}」(${hhmm})`;
 
       syncBackupStatusToUI({ statusMessage: statusMsg });
       return true;
     } catch (err) {
       store.updateUI({
-        statusMessage: `自動備份寫入提醒：請點擊上方「自動備份」重新確認檔案權限 (${err?.message || '寫入失敗'})`,
+        statusMessage: `自動備份提醒：可按 ⌘+S 重新儲存備份 (${err?.message || '寫入失敗'})`,
       });
       return false;
     } finally {

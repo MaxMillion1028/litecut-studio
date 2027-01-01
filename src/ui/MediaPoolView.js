@@ -91,28 +91,37 @@ export function mountMediaPoolView(container, store, backupManager = null) {
   function appendMediaToTimeline(media) {
     let selectedId = null;
     let jumpTime = 0;
+    let summaryMsg = '';
+    const currentPlayhead = store.getState().ui.playhead || 0;
 
-    store.commitTimeline(
-      (draft) => {
-        const res = insertMediaSeparated({
-          tracks: draft.tracks,
-          clips: draft.clips,
-          media,
-        });
-        draft.tracks = res.tracks;
-        draft.clips = res.clips;
-        selectedId = res.primaryClipId;
-        const created = draft.clips.find((c) => c.id === selectedId);
-        jumpTime = created ? created.startTime : 0;
-      },
-      media.type === 'video'
-        ? `已將「${media.name}」自動分離放入影片軌與音訊軌`
-        : `已將「${media.name}」加入時間軸`
-    );
+    store.commitTimeline((draft) => {
+      const res = insertMediaSeparated({
+        tracks: draft.tracks,
+        clips: draft.clips,
+        media,
+        playheadTime: currentPlayhead,
+      });
+      draft.tracks = res.tracks;
+      draft.clips = res.clips;
+      selectedId = res.primaryClipId;
+      const created = draft.clips.find((c) => c.id === selectedId);
+      jumpTime = created ? created.startTime : 0;
+
+      if (media.type === 'video') {
+        summaryMsg = `已將「${media.name}」分離至 ${res.targetTrackName || '影片軌'} 與 ${res.audioTrackName || '音訊軌'}`;
+      } else if (media.type === 'audio') {
+        summaryMsg = res.autoBalancedMix
+          ? `已將「${media.name}」放入獨立軌道 ${res.targetTrackName}（多軌同時播放，預設 55% 平衡音量不蓋過影片原音）`
+          : `已將「${media.name}」放入 ${res.targetTrackName}`;
+      } else {
+        summaryMsg = `已將「${media.name}」放入 ${res.targetTrackName || '時間軸'}`;
+      }
+    }, null);
 
     store.updateUI((prev) => ({
       selectedClipId: selectedId,
       playhead: jumpTime,
+      statusMessage: summaryMsg,
       seekGeneration: (prev.seekGeneration || 0) + 1,
     }));
   }

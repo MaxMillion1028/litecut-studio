@@ -2,6 +2,7 @@ import { Icons } from './icons.js';
 import {
   readLatestSnapshotFromIDB,
   rehydrateBackupMediaItems,
+  clearLocalBackupDatabase,
 } from '../core/backupManager.js';
 import { loadLocalMediaFile } from '../engine/mediaLoader.js';
 
@@ -14,11 +15,8 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
       throw new Error('備份檔案格式不正確，請選擇有效的 .litecut.json 專案檔。');
     }
 
-    // 1. Automatically rehydrate & relink all local video/audio/image files from IndexedDB Media Vault + embedded backup!
     const restoredMediaList = await rehydrateBackupMediaItems(payload, loadLocalMediaFile);
     store.replaceMediaPool(restoredMediaList);
-
-    // 2. Restore timeline (since restoredMediaList already populated mediaPool with matching IDs, missingMedia will be 0!)
     store.restoreFromBackup(payload);
     backupManager.attachExistingFileHandle(fileHandleOrNull, fallbackFilename);
 
@@ -30,19 +28,17 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
       statusMessage:
         remainingMissing === 0
           ? `已完整還原專案「${payload.timeline.name}」並自動連結全部 ${restoredMediaList.length} 個影音素材！`
-          : `已還原專案「${payload.timeline.name}」（已自動連結 ${restoredMediaList.length} 個素材，剩餘 ${remainingMissing} 個跨電腦大型檔案待拖入）`,
+          : `已還原專案「${payload.timeline.name}」（已自動連結 ${restoredMediaList.length} 個素材）`,
     });
   }
 
-  async function renderModal() {
+  /**
+   * Renders the setup modal SYNCHRONOUSLY (< 1ms) so the page ALWAYS opens instantaneously
+   * even if IndexedDB is busy, then populates the recovery banner asynchronously!
+   */
+  function renderModal() {
     const state = store.getState();
     if (state.ui.projectInitialized) {
-      host.innerHTML = '';
-      return;
-    }
-
-    const idbRecovery = await readLatestSnapshotFromIDB();
-    if (store.getState().ui.projectInitialized) {
       host.innerHTML = '';
       return;
     }
@@ -91,18 +87,15 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
 
             <input id="inp-open-backup-file" type="file" accept=".json,application/json" style="display:none" />
 
-            ${
-              idbRecovery?.timeline
-                ? `
-            <div style="margin-top:12px;padding:9px 12px;border-radius:6px;background:rgba(242,169,59,0.11);border:1px solid rgba(242,169,59,0.35);display:flex;align-items:center;justify-content:space-between;gap:10px;">
-              <div style="font-size:11.5px;color:var(--text-primary);">
-                偵測到上次自動存檔：<strong>${(idbRecovery.timeline.name || '').replace(/</g, '&lt;')}</strong>（含自動素材連結）
+            <div id="idb-recovery-banner" style="display:none;margin-top:12px;padding:9px 12px;border-radius:6px;background:rgba(242,169,59,0.11);border:1px solid rgba(242,169,59,0.35);align-items:center;justify-content:space-between;gap:8px;">
+              <div style="font-size:11.5px;color:var(--text-primary);min-width:0;">
+                偵測到上次自動存檔：<strong id="idb-recovery-name"></strong>
               </div>
-              <button id="btn-recover-idb" class="btn btn-sm btn-active">一鍵還原專案與素材</button>
+              <div style="display:flex;gap:5px;flex-shrink:0;">
+                <button id="btn-recover-idb" class="btn btn-sm btn-active">一鍵還原專案與素材</button>
+                <button id="btn-clear-idb" class="btn btn-sm btn-subtle" title="清除舊快取重新開始">清除</button>
+              </div>
             </div>
-            `
-                : ''
-            }
           </div>
 
           <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;">
@@ -132,7 +125,22 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
     const btnDefaultFolder = host.querySelector('#btn-setup-default-folder');
     const btnOpenExisting = host.querySelector('#btn-open-existing-backup');
     const fileInputBackup = host.querySelector('#inp-open-backup-file');
+    const recoveryBanner = host.querySelector('#idb-recovery-banner');
+    const recoveryNameEl = host.querySelector('#idb-recovery-name');
     const btnRecoverIdb = host.querySelector('#btn-recover-idb');
+    const btnClearIdb = host.querySelector('#btn-clear-idb');
+
+    let cachedRecovery = null;
+
+    // Probe IndexedDB asynchronously WITHOUT blocking UI render!
+    readLatestSnapshotFromIDB().then((idbRecovery) => {
+      if (store.getState().ui.projectInitialized || !host.contains(recoveryBanner)) return;
+      if (idbRecovery?.timeline) {
+        cachedRecovery = idbRecovery;
+        recoveryNameEl.textContent = idbRecovery.timeline.name || '未命名專案';
+        recoveryBanner.style.display = 'flex';
+      }
+    });
 
     const showErr = (msg) => {
       errBox.style.display = 'block';
@@ -235,24 +243,32 @@ export function mountProjectSetupModalView(rootContainer, store, backupManager) 
       }
     });
 
-    if (btnRecoverIdb && idbRecovery) {
-      btnRecoverIdb.addEventListener('click', async () => {
-        try {
-          btnRecoverIdb.disabled = true;
-          btnRecoverIdb.textContent = '正在自動連結素材...';
-          const fallbackName = `${idbRecovery.timeline.name || '還原專案'}_自動備份.litecut.json`;
-          await restoreProjectWithVaultMedia(idbRecovery, null, fallbackName);
-          await backupManager.bindDownloadFallbackMode(
-            idbRecovery.timeline.name || '還原專案',
-            { skipInitialDownload: true }
-          );
-        } catch (err) {
-          showErr(err?.message || '還原失敗');
-        } finally {
-          if (btnRecoverIdb) btnRecoverIdb.disabled = false;
+    btnRecoverIdb.addEventListener('click', async () => {
+      if (!cachedRecovery) return;
+      try {
+        btnRecoverIdb.disabled = true;
+        btnRecoverIdb.textContent = '正在連結素材...';
+        const fallbackName = `${cachedRecovery.timeline.name || '還原專案'}_自動備份.litecut.json`;
+        await restoreProjectWithVaultMedia(cachedRecovery, null, fallbackName);
+        await backupManager.bindDownloadFallbackMode(
+          cachedRecovery.timeline.name || '還原專案',
+          { skipInitialDownload: true }
+        );
+      } catch (err) {
+        showErr(err?.message || '還原失敗');
+      } finally {
+        if (btnRecoverIdb) {
+          btnRecoverIdb.disabled = false;
+          btnRecoverIdb.textContent = '一鍵還原專案與素材';
         }
-      });
-    }
+      }
+    });
+
+    btnClearIdb.addEventListener('click', async () => {
+      recoveryBanner.style.display = 'none';
+      cachedRecovery = null;
+      await clearLocalBackupDatabase();
+    });
   }
 
   let lastInit = null;

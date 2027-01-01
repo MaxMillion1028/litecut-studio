@@ -5,11 +5,11 @@ const MAX_HISTORY = 50;
 
 export function createInitialTracks() {
   return [
-    { id: 't1', type: 'subtitle', name: 'T1 字幕軌', muted: false, locked: false },
-    { id: 'v2', type: 'video', name: 'V2 覆疊畫面', muted: false, locked: false },
-    { id: 'v1', type: 'video', name: 'V1 主影片軌', muted: false, locked: false },
-    { id: 'a1', type: 'audio', name: 'A1 原音/音效', muted: false, locked: false },
-    { id: 'a2', type: 'audio', name: 'A2 背景音樂', muted: false, locked: false },
+    { id: 't1', type: 'subtitle', name: 'T1 字幕軌', muted: false, solo: false, locked: false },
+    { id: 'v2', type: 'video', name: 'V2 覆疊畫面', muted: false, solo: false, locked: false },
+    { id: 'v1', type: 'video', name: 'V1 主影片軌', muted: false, solo: false, locked: false },
+    { id: 'a1', type: 'audio', name: 'A1 原音/音效', muted: false, solo: false, locked: false },
+    { id: 'a2', type: 'audio', name: 'A2 背景音樂', muted: false, solo: false, locked: false },
   ];
 }
 
